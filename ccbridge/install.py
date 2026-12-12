@@ -260,11 +260,16 @@ def service_plan(role: str, platform: str, folder: Path, exe: Path, pythonw: Pat
         boot_out = ["launchctl", "bootout", f"{domain}/dev.ccbridge.{role}"]
         if uninstall:
             return {"file": target, "content": None, "run": [boot_out]}
+        # bootout returns before launchd has finished removing the job, and a bootstrap
+        # in that window fails with "5: Input/output error". So wait until the job is
+        # gone, and retry the bootstrap a few times.
         return {
             "file": target,
             "content": launchd_plist(role, exe, folder, path_env),
             "run": [boot_out, ["launchctl", "bootstrap", domain, str(target)]],
             "optional": [0],
+            "wait_gone": {0: ["launchctl", "print", f"{domain}/dev.ccbridge.{role}"]},
+            "retry": [1],
         }
     if platform.startswith("linux"):
         target = Path.home() / ".config" / "systemd" / "user" / f"ccbridge-{role}.service"
@@ -282,6 +287,20 @@ def service_plan(role: str, platform: str, folder: Path, exe: Path, pythonw: Pat
             script = windows_task_script(role, pythonw, folder)
         return {"file": None, "content": None, "run": [["powershell", "-NoProfile", "-NonInteractive", "-Command", script]]}
     raise SystemExit(f"ccbridge-setup: no service support for {platform}")
+
+
+SERVICE_RETRIES = 4
+GONE_TIMEOUT = 15.0
+
+
+def wait_until_gone(probe: list[str], timeout: float = GONE_TIMEOUT) -> bool:
+    """Wait until `probe` fails (the old job is unloaded). True if it went in time."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if subprocess.run(probe, capture_output=True).returncode != 0:
+            return True
+        time.sleep(0.25)
+    return False
 
 
 def cmd_service(args: argparse.Namespace) -> int:
@@ -307,8 +326,17 @@ def cmd_service(args: argparse.Namespace) -> int:
         target.write_text(content, encoding="utf-8")
         print(f"wrote {target}")
     optional = set(plan.get("optional", []))
+    wait_gone = plan.get("wait_gone", {})
+    retry = set(plan.get("retry", []))
     for i, command in enumerate(plan["run"]):
-        rc = subprocess.run(command, capture_output=i in optional or args.uninstall).returncode
+        attempts = SERVICE_RETRIES if i in retry else 1
+        for attempt in range(attempts):
+            rc = subprocess.run(command, capture_output=i in optional or args.uninstall).returncode
+            if rc == 0 or attempt == attempts - 1:
+                break
+            time.sleep(1 + attempt)
+        if i in wait_gone:
+            wait_until_gone(wait_gone[i])
         if rc != 0 and i not in optional and not args.uninstall:
             print(f"ccbridge-setup: {' '.join(command[:3])} failed ({rc})", file=sys.stderr)
             return rc

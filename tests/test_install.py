@@ -66,3 +66,31 @@ def test_channel_steps(tmp_path):
     steps = channel_steps("/bin/bun", "/bin/claude", tmp_path)
     assert steps[0][0] == ["/bin/bun", "install", "--frozen-lockfile"]
     assert steps[-1][0] == ["/bin/claude", "mcp", "add", "--scope", "user", "ccb", "--", "/bin/bun", str(tmp_path / "channel.ts")]
+
+
+def test_launchd_rerun_waits_for_the_old_job(tmp_path, monkeypatch):
+    """A rerun boots out the loaded job, waits until launchd has removed it, and
+    retries a bootstrap that fails with launchd's "5: Input/output error"."""
+    import argparse
+    import subprocess
+
+    from ccbridge import install
+
+    monkeypatch.setattr(install.sys, "platform", "darwin")
+    monkeypatch.setattr(install, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(install, "script_path", lambda name: tmp_path / name)
+    monkeypatch.setattr(install.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(install.time, "sleep", lambda s: None)
+    (tmp_path / "hub.toml").write_text("")
+    calls = []
+    answers = {"bootout": [0], "print": [0, 0, 113], "bootstrap": [5, 0]}
+
+    def run(cmd, **kw):
+        calls.append(cmd[1])
+        return subprocess.CompletedProcess(cmd, answers[cmd[1]].pop(0))
+
+    monkeypatch.setattr(install.subprocess, "run", run)
+    args = argparse.Namespace(role="hub", dry_run=False, uninstall=False)
+    assert install.cmd_service(args) == 0
+    assert calls == ["bootout", "print", "print", "print", "bootstrap", "bootstrap"]
+    assert (tmp_path / "Library" / "LaunchAgents" / "dev.ccbridge.hub.plist").exists()
