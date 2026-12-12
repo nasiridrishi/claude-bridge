@@ -165,3 +165,19 @@ async def test_a_bridge_channel_wins_over_session_messaging(agent):
     await a.handle_command({"id": 8, "session": "web", "kind": "instruction", "payload": {"text": "go"}})
     item = (await local.get("/channel/next", params={"session": "web", "wait": 1})).json()["item"]
     assert item["command_id"] == 8
+
+
+async def test_helper_not_signed_in_says_how_to_fix_it(agent):
+    a, hub, local, tmp = agent
+    work = tmp / ".claude-work"
+    work.mkdir()
+    a.cfg.claude_bin = fake_claude(
+        tmp, "import json,sys\nsys.stdin.read()\nprint(json.dumps({'result':'Not logged in \u00b7 Please run /login','is_error':True}))\n"
+    )
+    h = {"x-ccb-messaging": "1", "x-ccb-config-dir": quote(str(work))}
+    await local.post("/hook", headers=h, content=hook("SessionStart", "d1", "/w/api", permission_mode="bypassPermissions"))
+    await a.handle_command({"id": 9, "session": "api", "kind": "instruction", "payload": {"text": "x"}})
+    status, detail = hub.reports[-1][1:]
+    assert status == "failed" and "profile work" in detail
+    assert detail.endswith(f"CLAUDE_CONFIG_DIR={work} claude auth login")
+    assert "crossSessionInbound" not in detail

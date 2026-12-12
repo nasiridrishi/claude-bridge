@@ -144,12 +144,17 @@ What it needs:
 1. Claude Code v2.1.224 or later (v2.1.234 on Windows) for the desktop app and the `claude` the agent runs. Keep the desktop app up to date.
 2. The hooks in the profile the desktop app uses: `ccbridge-setup hooks` (or `--all-profiles`). Claude Spaces starts each desktop instance with its own `CLAUDE_CONFIG_DIR`, so `--all-profiles` covers them. Restart the desktop app, or start a new session, after adding the hooks.
 3. Restart the agent after updating claude-bridge: `ccbridge-setup service agent`.
-4. **If you use Bypass permissions** in the desktop app: Claude Code holds messages from other sessions for your approval, and the desktop app can't show that approval, so the message is dropped after five minutes. To let the bridge's instructions in, add this to that profile's `settings.json` (for example `~/.claude/settings.json`, or `~/.claude-<profile>/settings.json`):
+4. Sign in to Claude Code on the command line once for each profile whose desktop sessions you want to send instructions to. The desktop app keeps its own sign-in, which the helper can't use. For the default profile, `claude auth login`. For another profile, for example `~/.claude-work`:
+   ```
+   CLAUDE_CONFIG_DIR=~/.claude-work claude auth login
+   ```
+   Use the same account the desktop app uses for that profile. If you skip this, instructions fail with "isn't signed in for profile ..." and the exact command to run.
+5. **If you use Bypass permissions** in the desktop app: Claude Code holds messages from other sessions for your approval, and the desktop app can't show that approval, so the message is dropped after five minutes. To let the bridge's instructions in, add this to that profile's `settings.json` (for example `~/.claude/settings.json`, or `~/.claude-<profile>/settings.json`):
    ```json
    "crossSessionInbound": "accept"
    ```
    It lets every one of your local sessions message that profile's sessions without asking, so only add it where you want that. Sessions in Ask, Auto or Accept edits mode need nothing.
-5. Two desktop sessions open in the same folder can't be told apart by folder, so the helper sends nothing and says why. Use a worktree per session (the desktop app's default for parallel sessions), or close one.
+6. Two desktop sessions open in the same folder can't be told apart by folder, so the helper sends nothing and says why. Use a worktree per session (the desktop app's default for parallel sessions), or close one.
 
 To report only sessions started with `ccbridge-open`, set `track_all_sessions = false` in `agent.toml`. To stop instructions going through session messaging, set `session_messaging = false`.
 

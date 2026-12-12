@@ -303,6 +303,9 @@ class Agent:
             return
         if not reason:
             reason = (result or err.decode(errors="replace"))[-300:].strip() or "the helper gave no answer"
+        if not_logged_in(reason):
+            await self.report(cid, "failed", login_hint(config_dir))
+            return
         if rec.get("permission_mode") == "bypassPermissions":
             reason += (
                 ". This session bypasses permission prompts, so Claude Code holds messages from other sessions"
@@ -553,6 +556,23 @@ def helper_prompt(cwd: str, title: str, text: str) -> str:
         " through claude-bridge. They will read your final answer of this turn there:\n\n"
         f"{text}\n"
         "----- END MESSAGE -----\n"
+    )
+
+
+def not_logged_in(text: str) -> bool:
+    t = text.lower()
+    return "not logged in" in t or "please run /login" in t or "invalid api key" in t
+
+
+def login_hint(config_dir: str) -> str:
+    """The desktop app keeps its own sign-in, which the command line can't use. The
+    helper runs as the command line, so each profile needs one command-line sign-in."""
+    profile = profile_name(config_dir)
+    where = f"CLAUDE_CONFIG_DIR={config_dir} " if config_dir else ""
+    return (
+        f"not delivered: Claude Code on the command line isn't signed in for profile {profile}"
+        " (the desktop app's own sign-in doesn't count). Sign in once on that machine with:"
+        f" {where}claude auth login"
     )
 
 
