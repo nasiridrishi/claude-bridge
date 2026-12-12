@@ -1,0 +1,167 @@
+"""Sessions not started with ccbridge-open, such as the Claude desktop app's: named by
+folder, and reached through Claude Code's own session messaging."""
+
+import json
+import os
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+import httpx
+import pytest
+
+from ccbridge.agent import Agent, folder_name, helper_args, helper_env, helper_outcome, helper_prompt
+from ccbridge.config import AgentConfig
+from ccbridge.hook import headers_for
+from test_agent import FakeHub, drain
+
+
+@pytest.fixture
+def agent(tmp_path):
+    hub = FakeHub()
+    cfg = AgentConfig(hub_url="http://hub", state_dir=tmp_path)
+    a = Agent(cfg, client=httpx.AsyncClient(transport=hub.transport(), base_url="http://hub"))
+    local = httpx.AsyncClient(transport=httpx.ASGITransport(app=a.app()), base_url="http://agent")
+    return a, hub, local, tmp_path
+
+
+def hook(event, sid, cwd, **extra):
+    return json.dumps({"hook_event_name": event, "session_id": sid, "cwd": cwd, **extra})
+
+
+def test_folder_name():
+    assert folder_name("/Users/n/work/api") == "api"
+    assert folder_name("C:\\Users\\n\\My Project\\") == "My-Project"
+    assert folder_name("/w/.claude/worktrees/fix login!") == "fix-login"
+    assert folder_name("/") == folder_name("") == "session"
+    assert len(folder_name("/w/" + "x" * 80)) == 36
+
+
+def test_hook_headers():
+    assert headers_for({"CCB_HEADLESS": "1", "CCB_SESSION": "web"}) is None
+    assert headers_for({}) == {}
+    assert headers_for({"CCB_SESSION": "../x"}) == {}
+    h = headers_for({"CCB_SESSION": "web", "CLAUDE_CODE_MESSAGING_SOCKET": "/tmp/s"})
+    assert h == {"X-CCB-Session": "web", "X-CCB-Messaging": "1"}
+
+
+async def test_unnamed_sessions_are_named_by_folder(agent):
+    a, hub, local, tmp = agent
+    m = {"x-ccb-messaging": "1"}
+    await local.post("/hook", headers=m, content=hook("SessionStart", "d1", "/w/api", source="startup", permission_mode="default"))
+    await local.post("/hook", headers=m, content=hook("SessionStart", "d2", "/w/api", source="startup"))
+    await local.post("/hook", headers=m, content=hook("Stop", "d1", "/w/api", last_assistant_message="done"))
+    await local.post("/hook", content=hook("SessionEnd", "unknown", "/w/x"))  # never seen: ignored
+    await local.post("/hook", headers={"x-ccb-headless": "1"}, content=hook("Stop", "d3", "/w/web"))
+    await drain(a, hub)
+    assert [(e["session"], e["kind"]) for e in hub.events] == [("api", "session_start"), ("api-2", "session_start"), ("api", "stop")]
+    assert hub.events[0]["data"]["origin"] == "auto" and hub.events[0]["data"]["messaging"] is True
+    rec = a.registry.get("api")
+    assert rec["origin"] == "auto" and rec["messaging"] and rec["open"] and rec["permission_mode"] == "default"
+
+    # Once the first closes, a new session in the folder takes the plain name again.
+    await local.post("/hook", content=hook("SessionEnd", "d1", "/w/api"))
+    await local.post("/hook", headers=m, content=hook("SessionStart", "d4", "/w/api", source="startup"))
+    assert a.registry.find("d4") == "api"
+
+    # A session first seen mid-turn (started before the bridge) is still picked up.
+    await local.post("/hook", headers=m, content=hook("Stop", "d5", "/w/docs", last_assistant_message="x"))
+    assert a.registry.get("docs")["open"]
+
+
+async def test_tracking_all_sessions_can_be_turned_off(agent):
+    a, hub, local, _ = agent
+    a.cfg.track_all_sessions = False
+    assert (await local.post("/hook", content=hook("SessionStart", "d1", "/w/api"))).json() == {"ignored": True}
+    r = await local.post("/hook", headers={"x-ccb-session": "web"}, content=hook("SessionStart", "d2", "/w/web"))
+    assert r.json() == {"ok": True}
+
+
+def test_helper_command():
+    args = helper_args("claude", "haiku")
+    assert args[:2] == ["claude", "-p"]
+    assert args[args.index("--tools") + 1] == "ListAgents,SendMessage"
+    assert "--strict-mcp-config" in args and "--no-session-persistence" in args
+    assert args[args.index("--permission-prompts") + 1] == "none"
+    assert args[-2:] == ["--model", "haiku"]
+    assert "--model" not in helper_args("claude", "")
+    assert "--dangerously-skip-permissions" not in args and "bypassPermissions" not in args
+
+    env = helper_env({"CLAUDE_CONFIG_DIR": "/a", "CCB_SESSION": "x", "CLAUDE_CODE_MESSAGING_TOKEN": "t", "PATH": "/bin"}, "/h/.claude-work")
+    assert env == {"CLAUDE_CONFIG_DIR": "/h/.claude-work", "CCB_HEADLESS": "1", "PATH": "/bin"}
+    assert "CLAUDE_CONFIG_DIR" not in helper_env({"CLAUDE_CONFIG_DIR": "/a"}, "")
+
+    prompt = helper_prompt("/w/api", "", "run the tests\nand fix them")
+    assert "/w/api" in prompt and "run the tests\nand fix them\n----- END MESSAGE -----" in prompt
+    assert "[via claude-bridge]" in prompt
+
+
+def test_helper_outcome():
+    assert helper_outcome("Found it.\nSENT") == (True, "")
+    assert helper_outcome("**SENT**") == (True, "")
+    assert helper_outcome("NOT_SENT: two sessions in that folder") == (False, "two sessions in that folder")
+    assert helper_outcome("NOT_SENT") == (False, "the helper did not send it")
+    assert helper_outcome("I sent nothing") == (False, "")
+    assert helper_outcome("") == (False, "")
+
+
+def fake_claude(tmp: Path, body: str) -> str:
+    script = tmp / "fake_helper.py"
+    script.write_text(body)
+    if os.name == "nt":
+        fake = tmp / "fake-claude.cmd"
+        fake.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+    else:
+        fake = tmp / "fake-claude"
+        fake.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{script}' \"$@\"\n")
+        fake.chmod(0o755)
+    return str(fake)
+
+
+async def test_instruction_goes_through_session_messaging(agent):
+    a, hub, local, tmp = agent
+    work = tmp / ".claude-work"
+    work.mkdir()
+    log = tmp / "helper-log.json"
+    a.cfg.claude_bin = fake_claude(
+        tmp,
+        "import json,os,sys\n"
+        "prompt=sys.stdin.read()\n"
+        f"json.dump({{'args':sys.argv[1:],'cwd':os.getcwd(),'config':os.environ.get('CLAUDE_CONFIG_DIR'),"
+        f"'headless':os.environ.get('CCB_HEADLESS'),'prompt':prompt}}, open({str(log)!r},'w'))\n"
+        "print(json.dumps({'type':'result','result':'Found the session.\\nSENT','is_error':False}))\n",
+    )
+    h = {"x-ccb-messaging": "1", "x-ccb-config-dir": quote(str(work))}
+    await local.post("/hook", headers=h, content=hook("SessionStart", "d1", "/w/api", source="startup"))
+    await a.handle_command({"id": 5, "session": "api", "kind": "instruction", "payload": {"text": "run the tests"}})
+    assert hub.reports[-1][:2] == (5, "sent")
+    seen = json.loads(log.read_text())
+    assert seen["config"] == str(work) and seen["headless"] == "1"
+    assert Path(seen["cwd"]).resolve() == (tmp / "helper").resolve()
+    assert "/w/api" in seen["prompt"] and "run the tests" in seen["prompt"]
+    assert a.queues["api"].empty()  # not queued for a channel
+
+
+async def test_failed_delivery_says_why(agent):
+    a, hub, local, tmp = agent
+    a.cfg.claude_bin = fake_claude(
+        tmp, "import json,sys\nsys.stdin.read()\nprint(json.dumps({'result':'NOT_SENT: no session in that folder','is_error':False}))\n"
+    )
+    m = {"x-ccb-messaging": "1"}
+    await local.post("/hook", headers=m, content=hook("SessionStart", "d1", "/w/api", permission_mode="bypassPermissions"))
+    await a.handle_command({"id": 6, "session": "api", "kind": "instruction", "payload": {"text": "x"}})
+    status, detail = hub.reports[-1][1:]
+    assert status == "failed" and "no session in that folder" in detail and "crossSessionInbound" in detail
+
+    await local.post("/hook", content=hook("SessionEnd", "d1", "/w/api"))
+    await a.handle_command({"id": 7, "session": "api", "kind": "instruction", "payload": {"text": "x"}})
+    assert hub.reports[-1] == (7, "failed", "the session is closed")
+
+
+async def test_a_bridge_channel_wins_over_session_messaging(agent):
+    a, hub, local, _ = agent
+    await local.post("/hook", headers={"x-ccb-session": "web", "x-ccb-messaging": "1"}, content=hook("SessionStart", "d9", "/w/web"))
+    await local.post("/channel/hello", json={"session": "web"})
+    await a.handle_command({"id": 8, "session": "web", "kind": "instruction", "payload": {"text": "go"}})
+    item = (await local.get("/channel/next", params={"session": "web", "wait": 1})).json()["item"]
+    assert item["command_id"] == 8

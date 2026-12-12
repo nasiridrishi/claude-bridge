@@ -135,3 +135,19 @@ async def test_sessions_show_their_profile(hub):
     await post_events(hub, "100.0.0.2", {"session": "web", "kind": "session_start", "data": {"cwd": "/w"}})
     got = {s["name"]: s["profile"] for s in (await hub.list_sessions())["sessions"]}
     assert got == {"api": "work", "web": "default"}
+
+
+async def test_desktop_sessions_take_instructions_by_session_messaging(hub):
+    ip = "100.0.0.2"
+    await post_events(hub, ip, {"session": "api", "kind": "session_start", "data": {"cwd": "/w/api", "origin": "auto", "messaging": True}})
+    await post_events(hub, ip, {"session": "old", "kind": "session_start", "data": {"cwd": "/w/old", "origin": "auto", "messaging": False}})
+    await post_events(hub, ip, {"session": "web", "kind": "session_start", "data": {"cwd": "/w/web", "origin": "bridge", "messaging": True}})
+    await post_events(hub, ip, {"session": "web", "kind": "channel_up", "data": {}})
+    got = {s["name"]: s for s in (await hub.list_sessions())["sessions"]}
+    assert got["api"]["instructions_via"] == "session messaging" and got["api"]["can_receive_instructions"]
+    assert got["api"]["started_with"].startswith("Claude Code")
+    assert not got["old"]["can_receive_instructions"]
+    assert got["web"]["instructions_via"] == "channel" and got["web"]["started_with"] == "ccbridge-open"
+    await post_events(hub, ip, {"session": "api", "kind": "session_end", "data": {}})
+    got = {s["name"]: s for s in (await hub.list_sessions())["sessions"]}
+    assert got["api"]["instructions_via"] == "" and not got["api"]["can_receive_instructions"]

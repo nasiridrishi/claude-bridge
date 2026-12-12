@@ -98,6 +98,14 @@ class AgentConfig:
     resume_timeout_seconds: int = 1800
     tmux_fallback: bool = False
     allow_permission_relay: bool = False
+    # Report every Claude Code session on this machine, including the Claude desktop
+    # app's, not only those started with ccbridge-open. Unnamed ones are named by folder.
+    track_all_sessions: bool = True
+    # Pass instructions to sessions without a bridge channel (desktop app sessions)
+    # through Claude Code's session messaging, by a short helper `claude -p` run.
+    session_messaging: bool = True
+    helper_model: str = "haiku"  # model for that helper run; "" = the profile's default
+    helper_timeout_seconds: int = 180
 
     @classmethod
     def load(cls, path: str | os.PathLike[str]) -> "AgentConfig":
@@ -114,6 +122,10 @@ class AgentConfig:
             resume_timeout_seconds=int(data.get("resume_timeout_seconds", 1800)),
             tmux_fallback=bool(data.get("tmux_fallback", False)),
             allow_permission_relay=bool(data.get("allow_permission_relay", False)),
+            track_all_sessions=bool(data.get("track_all_sessions", True)),
+            session_messaging=bool(data.get("session_messaging", True)),
+            helper_model=str(data.get("helper_model", "haiku")),
+            helper_timeout_seconds=int(data.get("helper_timeout_seconds", 180)),
         )
 
     @property

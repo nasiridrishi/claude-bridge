@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   name TEXT NOT NULL,
   account TEXT NOT NULL DEFAULT '',
   profile TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT '',
+  messaging INTEGER NOT NULL DEFAULT 0,
   cwd TEXT NOT NULL DEFAULT '',
   claude_session_id TEXT NOT NULL DEFAULT '',
   state TEXT NOT NULL DEFAULT 'unknown',
@@ -76,6 +78,13 @@ DONE = "done"              # resume finished
 FAILED = "failed"
 OPEN_STATUSES = (QUEUED, WITH_AGENT, SENT)
 
+# Session columns added after the first release, with their definitions.
+NEW_SESSION_COLUMNS = (
+    ("profile", "TEXT NOT NULL DEFAULT ''"),
+    ("origin", "TEXT NOT NULL DEFAULT ''"),  # "bridge" (ccbridge-open) or "auto" (named by folder)
+    ("messaging", "INTEGER NOT NULL DEFAULT 0"),  # has Claude Code's session messaging inbox
+)
+
 
 class Store:
     def __init__(self, path: str | Path):
@@ -88,8 +97,9 @@ class Store:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
             columns = {r["name"] for r in self._db.execute("PRAGMA table_info(sessions)")}
-            if "profile" not in columns:  # databases made before profiles existed
-                self._db.execute("ALTER TABLE sessions ADD COLUMN profile TEXT NOT NULL DEFAULT ''")
+            for column, kind in NEW_SESSION_COLUMNS:  # databases made by older versions
+                if column not in columns:
+                    self._db.execute(f"ALTER TABLE sessions ADD COLUMN {column} {kind}")
 
     # -- helpers -------------------------------------------------------------
     def _q(self, sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row]:

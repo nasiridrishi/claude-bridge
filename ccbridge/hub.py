@@ -117,6 +117,10 @@ class Hub:
         profile = str(data.get("profile", ""))[:100]
         if profile:
             self.store.upsert_session(machine, name, profile=profile)
+        if data.get("origin") in ("bridge", "auto"):
+            self.store.upsert_session(machine, name, origin=data["origin"])
+        if "messaging" in data:
+            self.store.upsert_session(machine, name, messaging=1 if data.get("messaging") else 0)
 
         limit = MAX_RESULT_CHARS if kind in ("stop", "resume_result") else MAX_EVENT_CHARS
         text = clean(event.get("text"), limit)
@@ -184,6 +188,7 @@ class Hub:
     async def list_sessions(self, machine: str | None = None) -> dict[str, Any]:
         out = []
         for r in self.store.sessions(machine):
+            via = "channel" if r["channel_connected"] else "session messaging" if r["messaging"] else ""
             out.append(
                 {
                     "session": f"{r['machine']}/{r['name']}",
@@ -193,7 +198,9 @@ class Hub:
                     "profile": r["profile"] or "default",
                     "folder": r["cwd"],
                     "state": r["state"],
-                    "can_receive_instructions": bool(r["channel_connected"]) and r["state"] != "closed",
+                    "started_with": "ccbridge-open" if r["origin"] == "bridge" else "Claude Code (desktop app or terminal)" if r["origin"] == "auto" else "",
+                    "can_receive_instructions": bool(via) and r["state"] != "closed",
+                    "instructions_via": via if r["state"] != "closed" else "",
                     "watched": bool(r["watched"]),
                     "last_event": r["last_event_kind"],
                     "updated_at": _iso(r["updated_at"]),
@@ -254,7 +261,7 @@ class Hub:
         meaning = {
             "queued": "Waiting for the machine's agent to pick it up.",
             WITH_AGENT: "The machine has it and is passing it to the session.",
-            SENT: "Pushed into the session; the session has not confirmed it yet.",
+            SENT: "Passed to the session; it has not confirmed it yet. The result arrives when the session finishes its turn.",
             DELIVERED: "The session confirmed it and is working on it.",
             DONE: "Finished.",
             FAILED: "Not delivered.",
@@ -399,7 +406,7 @@ def build_mcp(hub: Hub, auth: Any = None):
 
     @mcp.tool(annotations={"readOnlyHint": True})
     async def list_sessions(machine: str | None = None) -> dict:
-        """List Claude Code sessions the bridge knows on every machine: name, machine, account, profile (the Claude Code config folder it runs under), folder, state, whether it can take instructions now, and the last event."""
+        """List Claude Code sessions the bridge knows on every machine: name, machine, account, profile (the Claude Code config folder it runs under), folder, state, whether it can take instructions now and how (a bridge channel, or Claude Code's session messaging for desktop app sessions), and the last event. Sessions not started with ccbridge-open are named after their folder."""
         return await run("list_sessions", {"machine": machine}, hub.list_sessions(machine))
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -414,7 +421,7 @@ def build_mcp(hub: Hub, auth: Any = None):
 
     @mcp.tool
     async def send_instruction(session: str, text: str, machine: str | None = None) -> dict:
-        """Send an instruction into an open session as a new turn. Returns queued, sent or delivered (the session confirmed it). Check later with instruction_status."""
+        """Send an instruction into an open session as a new turn. Returns queued, sent or delivered (the session confirmed it). Check later with instruction_status. For a desktop app session it goes through Claude Code's session messaging, which takes a few seconds more; the result arrives as the session's stop event."""
         return await run("send_instruction", {"session": session, "text": text}, hub.send_instruction(session, text, machine))
 
     @mcp.tool(annotations={"readOnlyHint": True})

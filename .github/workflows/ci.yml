@@ -33,3 +33,22 @@ jobs:
           bun run check
       - name: Tests
         run: python -m pytest -q
+
+  # The channel's bun.lock must stay readable by older Bun (1.2 and 1.3), which can't
+  # parse the lockfile format newer Bun writes. Regenerate it with Bun 1.2 if this fails.
+  lockfile:
+    strategy:
+      fail-fast: false
+      matrix:
+        bun: ["1.2.0", "1.3.14"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ matrix.bun }}
+      - name: Install with the committed lockfile
+        working-directory: channel
+        run: |
+          bun install --frozen-lockfile
+          bun run check

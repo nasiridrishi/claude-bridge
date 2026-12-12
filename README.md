@@ -9,15 +9,16 @@ Claude (web, desktop or mobile) ──HTTPS + GitHub OAuth──▶ Tailscale Fu
                  agent (machine A)                                    agent (machine B)
          local socket, or 127.0.0.1 + token on Windows        same, dials the hub over Tailscale
                    ▲             ▲                                    holds no secrets
-        ccbridge-hook       ccb channel (inside each session started with ccbridge-open)
+        ccbridge-hook       ccb channel (sessions started with ccbridge-open)
+        (every session)     or Claude Code's session messaging (desktop app sessions)
 ```
 
 | Part | Runs on | What it does |
 | --- | --- | --- |
 | `ccbridge-hub` | one machine, as a login service | Remote MCP server for Claude; event log and session list (SQLite); phone push |
-| `ccbridge-agent` | every machine with Claude Code, as a login service | Takes hook events and channel traffic locally; sends events to the hub; long-polls the hub for instructions; runs headless resumes |
+| `ccbridge-agent` | every machine with Claude Code, as a login service | Takes hook events and channel traffic locally; sends events to the hub; long-polls the hub for instructions; passes them to desktop app sessions through Claude Code's session messaging; runs headless resumes |
 | `channel/channel.ts` | every machine, spawned by Claude Code | Claude Code channel `ccb`: pushes an instruction into the open session; its `ack` tool confirms it arrived |
-| `ccbridge-hook` | every machine, run by Claude Code | Forwards SessionStart, SessionEnd, Stop, StopFailure and Notification (`permission_prompt\|elicitation_dialog`) to the agent |
+| `ccbridge-hook` | every machine, run by Claude Code | Forwards SessionStart, SessionEnd, Stop, StopFailure and Notification (`permission_prompt\|elicitation_dialog`) to the agent, for every session, the desktop app's included |
 | `ccbridge-open` | every machine | Starts Claude Code with `CCB_SESSION=<name>` and the channel loaded (in tmux on macOS and Linux) |
 | `ccbridge-setup` | every machine | Adds the hooks, registers the channel, installs the login service |
 
@@ -29,7 +30,7 @@ Sessions are named `machine/name`, for example `desktop/api`. A bare name works 
 
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) on every machine whose sessions you want to reach. Channels are a research preview; Team and Enterprise orgs must enable them.
 - [Tailscale](https://tailscale.com/download) on every machine, with MagicDNS and HTTPS certificates turned on for your tailnet (admin console, DNS page).
-- [uv](https://docs.astral.sh/uv/) (it brings Python 3.11+) and [Bun](https://bun.sh).
+- [uv](https://docs.astral.sh/uv/) (it brings Python 3.11+) and [Bun](https://bun.sh) 1.2 or later.
 - tmux on macOS and Linux (optional, but it keeps sessions open after you close the terminal).
 - A GitHub account (sign-in for the connector) and a Claude plan that allows custom connectors.
 
@@ -130,6 +131,28 @@ Claude Code keeps each account in its own config folder, picked with `CLAUDE_CON
 
 Session names are per machine, across all profiles: `ccbridge-open` refuses a name that is already open on another profile.
 
+## Claude desktop app sessions
+
+The desktop app's Code tab runs the same Claude Code, with the same hooks, but it can't load the `ccb` channel (channels need a command-line flag). The bridge still reaches those sessions:
+
+- **Seen:** the hooks report every session, not only those started with `ccbridge-open`. A session without a bridge name is named after its folder (`api`, then `api-2` while two are open there). `list_sessions`, `get_updates`, `get_result`, `watch_session` and the phone push work as for any other session.
+- **Instructions:** they go through Claude Code's own [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging). The agent runs a short `claude -p` helper on the session's profile, allowed only the `ListAgents` and `SendMessage` tools. It finds the open session by its folder and sends your text word for word. The session takes it as a new turn, and its result comes back when that turn ends. Each instruction costs one small helper turn (Haiku by default; `helper_model` in `agent.toml`). `list_sessions` shows `"instructions_via": "session messaging"` for these sessions.
+- **Closed sessions:** `resume_session` works for them as for any other, in allowlisted folders.
+
+What it needs:
+
+1. Claude Code v2.1.224 or later (v2.1.234 on Windows) for the desktop app and the `claude` the agent runs. Keep the desktop app up to date.
+2. The hooks in the profile the desktop app uses: `ccbridge-setup hooks` (or `--all-profiles`). Claude Spaces starts each desktop instance with its own `CLAUDE_CONFIG_DIR`, so `--all-profiles` covers them. Restart the desktop app, or start a new session, after adding the hooks.
+3. Restart the agent after updating claude-bridge: `ccbridge-setup service agent`.
+4. **If you use Bypass permissions** in the desktop app: Claude Code holds messages from other sessions for your approval, and the desktop app can't show that approval, so the message is dropped after five minutes. To let the bridge's instructions in, add this to that profile's `settings.json` (for example `~/.claude/settings.json`, or `~/.claude-<profile>/settings.json`):
+   ```json
+   "crossSessionInbound": "accept"
+   ```
+   It lets every one of your local sessions message that profile's sessions without asking, so only add it where you want that. Sessions in Ask, Auto or Accept edits mode need nothing.
+5. Two desktop sessions open in the same folder can't be told apart by folder, so the helper sends nothing and says why. Use a worktree per session (the desktop app's default for parallel sessions), or close one.
+
+To report only sessions started with `ccbridge-open`, set `track_all_sessions = false` in `agent.toml`. To stop instructions going through session messaging, set `session_messaging = false`.
+
 ## Per-OS notes
 
 | | macOS | Linux | Windows |
@@ -147,7 +170,7 @@ Windows sessions run in the terminal you start them from. `tmux_fallback` needs 
 - Public endpoint: GitHub OAuth through FastMCP's proxy, one numeric GitHub ID, rate-limited OAuth routes, signed tokens, no tokens in URLs. Client IPs aren't reliable behind Funnel, so there's no IP allowlist on the public side.
 - Agent API: a separate port on the hub's Tailscale IP, never funneled. Agents are known by their Tailscale IP, so they carry no secrets.
 - Local API: never on a network address. On Windows the token is new at every agent start and lives only in the state folder.
-- What the bridge can do: inject text into sessions started with `ccbridge-open`, and resume closed sessions in allowlisted folders. No shell or file tools. Headless resumes run with `--permission-prompts none`, so prompts are denied, never bypassed.
+- What the bridge can do: inject text into sessions started with `ccbridge-open`, pass text to your other open sessions through Claude Code's session messaging, and resume closed sessions in allowlisted folders. No shell or file tools. Headless resumes and the messaging helper run with `--permission-prompts none`, so prompts are denied, never bypassed. The helper has only the `ListAgents` and `SendMessage` tools and no MCP servers, and it never runs in a bypass mode, so a session that bypasses prompts keeps Claude Code's own check on incoming messages unless you set `crossSessionInbound` yourself.
 - Injected text arrives as `<channel source="ccb" from="claude_bridge" ...>`. Every MCP call is in the hub's audit table. Results are capped and obvious secrets redacted before they leave the hub. Pushes carry only the session name and what happened.
 - Never reads Claude credentials. It only passes each session's own `CLAUDE_CONFIG_DIR` back to `claude` on resume.
 
@@ -155,6 +178,7 @@ Windows sessions run in the terminal you start them from. `tmux_fallback` needs 
 
 - Channels are a research preview. If they're blocked, set `tmux_fallback = true` in `agent.toml` (macOS, Linux) and instructions are typed into the tmux session instead, with no delivery confirmation.
 - Instructions only reach open sessions. A sleeping or logged-out machine gets nothing.
+- An instruction sent through session messaging arrives in the session as a message from another of your sessions, not as your own typed prompt. Claude in that session normally acts on it, but it may ask you before a risky step, and a message can't approve a permission prompt.
 - Sessions can still stop on permission prompts. Use allow rules or auto mode in bridged projects, or turn on relay (`allow_permission_relay` in both configs plus `CCB_PERMISSION_RELAY=1` before `ccbridge-open`).
 - The connector is pull only. Claude sees events when you ask, or when a scheduled check runs; the push is the instant ping.
 - Funnel serves only ports 443, 8443 and 10000 publicly, with a bandwidth cap.
@@ -163,7 +187,7 @@ Windows sessions run in the terminal you start them from. `tmux_fallback` needs 
 
 ```
 uv venv && uv pip install -e '.[dev]'
-cd channel && bun install && cd ..
+cd channel && bun install --frozen-lockfile && cd ..
 uv run pytest
 ```
 

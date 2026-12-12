@@ -21,3 +21,11 @@ resume_timeout_seconds = 1800
 tmux_fallback = false
 # Pass permission prompts to Claude. Also needs the hub setting and CCB_PERMISSION_RELAY=1.
 allow_permission_relay = false
+# Report every Claude Code session here, the desktop app's included, not only those
+# started with ccbridge-open. Unnamed sessions are named after their folder.
+track_all_sessions = true
+# Pass instructions to sessions without a channel (desktop app sessions) through Claude
+# Code's session messaging, with a short `claude -p` helper run per instruction.
+session_messaging = true
+helper_model = "haiku"      # "" uses the profile's default model
+helper_timeout_seconds = 180

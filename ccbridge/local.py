@@ -19,6 +19,8 @@ from typing import Any
 ENDPOINT_FILE = "agent-endpoint.json"
 TOKEN_HEADER = "X-CCB-Token"
 CONFIG_DIR_HEADER = "X-CCB-Config-Dir"
+SESSION_HEADER = "X-CCB-Session"
+MESSAGING_HEADER = "X-CCB-Messaging"
 DEFAULT_PROFILE = "default"
 PROFILE_PREFIX = ".claude-"
 
