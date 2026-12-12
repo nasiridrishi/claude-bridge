@@ -107,7 +107,7 @@ def test_helper_outcome():
 
 def fake_claude(tmp: Path, body: str) -> str:
     script = tmp / "fake_helper.py"
-    script.write_text(body)
+    script.write_text(body, encoding="utf-8")
     if os.name == "nt":
         fake = tmp / "fake-claude.cmd"
         fake.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
