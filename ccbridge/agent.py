@@ -57,6 +57,50 @@ def folder_name(cwd: str) -> str:
     return base or "session"
 
 
+def claude_dir(config_dir: str) -> Path:
+    """The Claude Code config folder a session runs under: its CLAUDE_CONFIG_DIR, or ~/.claude."""
+    return Path(config_dir) if config_dir else Path.home() / ".claude"
+
+
+def live_sessions(config_dir: str) -> list[dict[str, Any]] | None:
+    """Claude Code's own list of running sessions for one config folder (`sessions/<pid>.json`),
+    the list ListAgents shows. None when this Claude Code version keeps no such list."""
+    folder = claude_dir(config_dir) / "sessions"
+    if not folder.is_dir():
+        return None
+    out = []
+    for path in folder.glob("*.json"):
+        try:
+            entry = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(entry, dict) and _alive(entry.get("pid")):
+            out.append(entry)
+    return out
+
+
+def find_live(entries: list[dict[str, Any]] | None, claude_session_id: str) -> dict[str, Any] | None:
+    """The running session with this Claude Code session id."""
+    if not entries or not claude_session_id:
+        return None
+    return next((e for e in entries if e.get("sessionId") == claude_session_id), None)
+
+
+def _alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        # os.kill on Windows ends the process instead of probing it; trust the file there.
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def normalize_hook(payload: dict[str, Any], session: str) -> dict[str, Any] | None:
     """Turn a Claude Code hook input into a bridge event, or None to ignore it."""
     name = payload.get("hook_event_name")
@@ -261,20 +305,31 @@ class Agent:
         """Pass an instruction to an open session with Claude Code's own session messaging.
 
         A short `claude -p` helper, on the session's own profile and allowed only the
-        ListAgents and SendMessage tools, finds the session by its folder and sends the
-        text. The session takes it as a new turn; its Stop hook brings the result back.
+        ListAgents and SendMessage tools, sends the text to the session. The session is
+        picked by its Claude Code session id: Claude Code's own list of running sessions
+        gives the name ListAgents shows for that id, so several sessions in one folder
+        (a fork, say) never get mixed up. Only where Claude Code keeps no such list does
+        the helper fall back to the folder. The session takes the text as a new turn; its
+        Stop hook brings the result back.
         """
         rec = self.registry.get(session)
         if not rec.get("open"):
             await self.report(cid, "failed", "the session is closed")
             return
         cwd = str(rec.get("cwd", ""))
-        if not cwd:
-            await self.report(cid, "failed", "the bridge doesn't know this session's folder yet")
-            return
         config_dir = str(rec.get("config_dir", ""))
         if config_dir and not Path(config_dir).is_dir():
             await self.report(cid, "failed", f"this session's Claude profile folder is gone ({profile_name(config_dir)})")
+            return
+        claude_id = str(rec.get("claude_session_id", ""))
+        entries = live_sessions(config_dir)
+        live = find_live(entries, claude_id)
+        if entries is not None and claude_id and not live:
+            await self.report(cid, "failed", f"Claude Code doesn't list session {claude_id[:8]} as running on this machine")
+            return
+        target = str(live.get("name") or "") if live else ""
+        if not target and not cwd:
+            await self.report(cid, "failed", "the bridge doesn't know this session's folder yet")
             return
         await self.report(cid, "with_agent", "passing it to the session through Claude Code session messaging")
         workdir = self.cfg.state_dir / "helper"
@@ -282,7 +337,7 @@ class Agent:
         claude = shutil.which(self.cfg.claude_bin) or self.cfg.claude_bin
         args = helper_args(claude, self.cfg.helper_model)
         env = helper_env(dict(os.environ), config_dir)
-        prompt = helper_prompt(cwd, str(rec.get("title", "")), text)
+        prompt = helper_prompt(cwd, str(rec.get("title", "")), text, name=target)
         extra: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -399,6 +454,10 @@ class Agent:
             messaging = request.headers.get(MESSAGING_HEADER.lower()) == "1"
             data = event["data"]
             data.update(profile=profile_name(config_dir), origin=origin, messaging=messaging)
+            live = find_live(live_sessions(config_dir), claude_id)
+            title = (live or {}).get("name") or payload.get("session_title")
+            if isinstance(title, str) and title:
+                data["title"] = title[:200]
             exact = {"config_dir": config_dir, "profile": data["profile"], "origin": origin, "messaging": messaging}
             if event["kind"] == "session_end":
                 agent.registry.update(session, open=False)
@@ -533,18 +592,34 @@ def helper_env(environ: dict[str, str], config_dir: str) -> dict[str, str]:
     return env
 
 
-def helper_prompt(cwd: str, title: str, text: str) -> str:
-    """What the helper is asked to do: find the session by folder and pass the text on, word for word."""
-    hint = f"It may be named {title!r}.\n" if title else ""
+def helper_prompt(cwd: str, title: str, text: str, name: str = "") -> str:
+    """What the helper is asked to do: find the one session and pass the text on, word for word.
+
+    With `name` (the session's name in ListAgents, looked up from its session id) the helper
+    matches that exact name; without it, the folder."""
+    if name:
+        find = (
+            "2. Find the Claude Code session on this machine whose name, as ListAgents prints it before the"
+            " [ref] in brackets, is exactly the text on the next line, letter for letter:\n"
+            f"{name}\n"
+            "A name that only starts with it or contains it does not match: \"Veolia\" is not \"Veolia (fork)\".\n"
+        )
+        to = "Address it by that name; add its [ref] only if SendMessage asks you to."
+    else:
+        hint = f"It may be named {title!r}.\n" if title else ""
+        find = (
+            "2. Find the one Claude Code session on this machine whose working directory is exactly this folder"
+            " (on Windows, ignore letter case and slash direction):\n"
+            f"{cwd}\n"
+            f"{hint}"
+        )
+        to = ""
     return (
         "You deliver one message for claude-bridge, the owner's own tool. Do only this:\n"
         "1. Call ListAgents.\n"
-        "2. Find the one Claude Code session on this machine whose working directory is exactly this folder"
-        " (on Windows, ignore letter case and slash direction):\n"
-        f"{cwd}\n"
-        f"{hint}"
+        f"{find}"
         "Leave out subagents, teammates, and sessions on other machines or in the cloud.\n"
-        "3. If exactly one session matches, call SendMessage once to it. The message is the text between the"
+        f"3. If exactly one session matches, call SendMessage once to it. {to} The message is the text between the"
         " BEGIN and END lines below, copied exactly, with nothing added or left out. Use the summary"
         " \"Instruction via claude-bridge\". Do not ask to be told when it goes idle.\n"
         "4. If no session matches, or more than one does, send nothing.\n"

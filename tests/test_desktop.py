@@ -17,7 +17,9 @@ from test_agent import FakeHub, drain
 
 
 @pytest.fixture
-def agent(tmp_path):
+def agent(tmp_path, monkeypatch):
+    # Claude Code's live session list is read from ~/.claude; keep the real one out of tests.
+    monkeypatch.setenv("HOME", str(tmp_path))
     hub = FakeHub()
     cfg = AgentConfig(hub_url="http://hub", state_dir=tmp_path)
     a = Agent(cfg, client=httpx.AsyncClient(transport=hub.transport(), base_url="http://hub"))
@@ -181,3 +183,54 @@ async def test_helper_not_signed_in_says_how_to_fix_it(agent):
     assert status == "failed" and "profile work" in detail
     assert detail.endswith(f"CLAUDE_CONFIG_DIR={work} claude auth login")
     assert "crossSessionInbound" not in detail
+
+
+def live(config: Path, pid: int, sid: str, name: str, cwd: str) -> None:
+    """A Claude Code live-session record, as Claude Code writes it to <config>/sessions/<pid>.json."""
+    (config / "sessions").mkdir(parents=True, exist_ok=True)
+    (config / "sessions" / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": sid, "name": name, "cwd": cwd, "kind": "interactive"}))
+
+
+async def test_a_fork_in_the_same_folder_is_reached_by_its_id(agent):
+    a, hub, local, tmp = agent
+    work = tmp / ".claude-work"
+    work.mkdir()
+    # Two running sessions in one folder: the original and a fork. Both pids are alive (this test process).
+    live(work, os.getpid(), "id-original", "Veolia", "/w/veolia")
+    live(work, os.getppid(), "id-fork", "Veolia (fork)", "/w/veolia")
+    log = tmp / "helper-log.json"
+    a.cfg.claude_bin = fake_claude(
+        tmp,
+        "import json,sys\n"
+        f"json.dump({{'prompt':sys.stdin.read()}}, open({str(log)!r},'w'))\n"
+        "print(json.dumps({'type':'result','result':'SENT','is_error':False}))\n",
+    )
+    h = {"x-ccb-messaging": "1", "x-ccb-config-dir": quote(str(work))}
+    await local.post("/hook", headers=h, content=hook("SessionStart", "id-original", "/w/veolia"))
+    await local.post("/hook", headers=h, content=hook("SessionStart", "id-fork", "/w/veolia"))
+    await drain(a, hub)
+    assert [(e["session"], e["data"]["title"]) for e in hub.events] == [("veolia", "Veolia"), ("veolia-2", "Veolia (fork)")]
+
+    await a.handle_command({"id": 9, "session": "veolia-2", "kind": "instruction", "payload": {"text": "status?"}})
+    assert hub.reports[-1][:2] == (9, "sent")
+    prompt = json.loads(log.read_text())["prompt"]
+    assert "\nVeolia (fork)\n" in prompt and "letter for letter" in prompt
+    assert "working directory" not in prompt
+
+
+async def test_a_session_claude_code_no_longer_lists_is_not_guessed(agent):
+    a, hub, local, tmp = agent
+    work = tmp / ".claude-work"
+    work.mkdir()
+    live(work, os.getpid(), "someone-else", "Other", "/w/api")
+    a.cfg.claude_bin = fake_claude(tmp, "import sys\nsys.exit('the helper must not run')\n")
+    h = {"x-ccb-messaging": "1", "x-ccb-config-dir": quote(str(work))}
+    await local.post("/hook", headers=h, content=hook("SessionStart", "gone-123456", "/w/api"))
+    await a.handle_command({"id": 10, "session": "api", "kind": "instruction", "payload": {"text": "x"}})
+    assert hub.reports[-1] == (10, "failed", "Claude Code doesn't list session gone-123 as running on this machine")
+
+
+def test_helper_prompt_by_name():
+    p = helper_prompt("/w/veolia", "", "hello", name="Veolia (fork)")
+    assert "\nVeolia (fork)\n" in p and "working directory" not in p and "hello" in p
+    assert "working directory" in helper_prompt("/w/veolia", "", "hello")

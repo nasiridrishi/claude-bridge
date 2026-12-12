@@ -22,9 +22,11 @@ Claude (web, desktop or mobile) ──HTTPS + GitHub OAuth──▶ Tailscale Fu
 | `ccbridge-open` | every machine | Starts Claude Code with `CCB_SESSION=<name>` and the channel loaded (in tmux on macOS and Linux) |
 | `ccbridge-setup` | every machine | Adds the hooks, registers the channel, installs the login service |
 
-Tools Claude gets: `list_sessions`, `get_updates(cursor)`, `get_result(session)`, `send_instruction(session, text)`, `instruction_status(command_id)`, `resume_session(session, text)`, `watch_session(session)`, and `answer_permission` only if you turn relay on.
+Tools Claude gets: `list_sessions`, `get_updates(cursor)`, `get_result(session)`, `send_instruction(session, text, wait, timeout)`, `instruction_status(command_id)`, `wait_for_result(command_id, timeout)`, `resume_session(session, text)`, `watch_session(session)`, and `answer_permission` only if you turn relay on.
 
-Sessions are named `machine/name`, for example `desktop/api`. A bare name works when only one machine has it.
+To get a session's reply without polling, pass `wait: true` to `send_instruction`, or call `wait_for_result` with the `command_id` it returned. Either returns the moment the session's turn ends, with its final message in `result`. Each call waits at most `timeout` seconds (default 120, at most 300); if the turn is still running then, call `wait_for_result` again.
+
+`list_sessions` lists every session on its own, with its Claude Code session `id`, its `title` (its name in Claude Code) and a bridge name such as `desktop/api`. Pass the `id` (or its first 6 or more characters, optionally as `machine/<id>`) wherever a tool takes `session`: it always picks one session, even when several are open in one folder. A bridge name, title or folder works too, but only when exactly one open session matches; otherwise the error lists the matching sessions with their ids.
 
 ## What you need
 
@@ -136,7 +138,7 @@ Session names are per machine, across all profiles: `ccbridge-open` refuses a na
 The desktop app's Code tab runs the same Claude Code, with the same hooks, but it can't load the `ccb` channel (channels need a command-line flag). The bridge still reaches those sessions:
 
 - **Seen:** the hooks report every session, not only those started with `ccbridge-open`. A session without a bridge name is named after its folder (`api`, then `api-2` while two are open there). `list_sessions`, `get_updates`, `get_result`, `watch_session` and the phone push work as for any other session.
-- **Instructions:** they go through Claude Code's own [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging). The agent runs a short `claude -p` helper on the session's profile, allowed only the `ListAgents` and `SendMessage` tools. It finds the open session by its folder and sends your text word for word. The session takes it as a new turn, and its result comes back when that turn ends. Each instruction costs one small helper turn (Haiku by default; `helper_model` in `agent.toml`). `list_sessions` shows `"instructions_via": "session messaging"` for these sessions.
+- **Instructions:** they go through Claude Code's own [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging). The agent runs a short `claude -p` helper on the session's profile, allowed only the `ListAgents` and `SendMessage` tools. It finds the session by its id: Claude Code's own list of running sessions (`sessions/` in the profile folder) gives the name `ListAgents` shows for that id, and the helper sends your text word for word to the session with exactly that name. A fork in the same folder is a different session with its own id, so it is never mixed up with the original. Only where Claude Code keeps no such list does the helper fall back to the session's folder. The session takes it as a new turn, and its result comes back when that turn ends. Each instruction costs one small helper turn (Haiku by default; `helper_model` in `agent.toml`). `list_sessions` shows `"instructions_via": "session messaging"` for these sessions.
 - **Closed sessions:** `resume_session` works for them as for any other, in allowlisted folders.
 
 What it needs:
@@ -154,7 +156,7 @@ What it needs:
    "crossSessionInbound": "accept"
    ```
    It lets every one of your local sessions message that profile's sessions without asking, so only add it where you want that. Sessions in Ask, Auto or Accept edits mode need nothing.
-6. Two desktop sessions open in the same folder can't be told apart by folder, so the helper sends nothing and says why. Use a worktree per session (the desktop app's default for parallel sessions), or close one.
+6. Two open sessions with exactly the same name in one profile can't be told apart in `ListAgents`, so the helper sends nothing and says why. Rename one of them.
 
 To report only sessions started with `ccbridge-open`, set `track_all_sessions = false` in `agent.toml`. To stop instructions going through session messaging, set `session_messaging = false`.
 

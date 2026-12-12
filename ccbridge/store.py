@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS commands (
   payload TEXT NOT NULL,
   status TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '',
-  updated_at REAL NOT NULL
+  updated_at REAL NOT NULL,
+  after_event INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS commands_machine_status ON commands (machine, status);
 CREATE TABLE IF NOT EXISTS agents (
@@ -83,6 +84,15 @@ NEW_SESSION_COLUMNS = (
     ("profile", "TEXT NOT NULL DEFAULT ''"),
     ("origin", "TEXT NOT NULL DEFAULT ''"),  # "bridge" (ccbridge-open) or "auto" (named by folder)
     ("messaging", "INTEGER NOT NULL DEFAULT 0"),  # has Claude Code's session messaging inbox
+    ("title", "TEXT NOT NULL DEFAULT ''"),  # the session's name in Claude Code (desktop app title)
+)
+
+
+# Command columns added after the first release.
+NEW_COMMAND_COLUMNS = (
+    # The last event id when the command was queued: its result is the session's first
+    # finished turn after this.
+    ("after_event", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -100,6 +110,10 @@ class Store:
             for column, kind in NEW_SESSION_COLUMNS:  # databases made by older versions
                 if column not in columns:
                     self._db.execute(f"ALTER TABLE sessions ADD COLUMN {column} {kind}")
+            columns = {r["name"] for r in self._db.execute("PRAGMA table_info(commands)")}
+            for column, kind in NEW_COMMAND_COLUMNS:
+                if column not in columns:
+                    self._db.execute(f"ALTER TABLE commands ADD COLUMN {column} {kind}")
 
     # -- helpers -------------------------------------------------------------
     def _q(self, sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
@@ -147,9 +161,6 @@ class Store:
             rows = self._q("SELECT * FROM sessions ORDER BY updated_at DESC")
         return [dict(r) for r in rows]
 
-    def find_sessions(self, name: str) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._q("SELECT * FROM sessions WHERE name = ?", (name,))]
-
     # -- events --------------------------------------------------------------
     def add_event(self, machine: str, session: str, kind: str, text: str = "", data: dict[str, Any] | None = None) -> int:
         event_id = self._x(
@@ -174,6 +185,14 @@ class Store:
         )
         return _event(rows[0]) if rows else None
 
+    def first_event_after(self, machine: str, session: str, after: int, kinds: tuple[str, ...]) -> dict[str, Any] | None:
+        marks = ",".join("?" for _ in kinds)
+        rows = self._q(
+            f"SELECT * FROM events WHERE machine = ? AND session = ? AND id > ? AND kind IN ({marks}) ORDER BY id LIMIT 1",
+            (machine, session, after, *kinds),
+        )
+        return _event(rows[0]) if rows else None
+
     def last_event_id(self) -> int:
         rows = self._q("SELECT COALESCE(MAX(id), 0) AS m FROM events")
         return int(rows[0]["m"])
@@ -182,8 +201,8 @@ class Store:
     def add_command(self, machine: str, session: str, kind: str, payload: dict[str, Any]) -> int:
         now = time.time()
         return self._x(
-            "INSERT INTO commands (ts, machine, session, kind, payload, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (now, machine, session, kind, json.dumps(payload), QUEUED, now),
+            "INSERT INTO commands (ts, machine, session, kind, payload, status, updated_at, after_event) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (now, machine, session, kind, json.dumps(payload), QUEUED, now, self.last_event_id()),
         )
 
     def take_commands(self, machine: str, limit: int = 20) -> list[dict[str, Any]]:

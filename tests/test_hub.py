@@ -98,7 +98,7 @@ async def test_resume_rules(hub):
 async def test_ambiguous_names_need_mac(hub):
     await post_events(hub, "100.0.0.1", {"session": "api", "kind": "session_start"})
     await post_events(hub, "100.0.0.2", {"session": "api", "kind": "session_start"})
-    with pytest.raises(BridgeError, match="several machines"):
+    with pytest.raises(BridgeError, match="matches several sessions"):
         await hub.get_result("api")
     assert (await hub.get_result("desktop/api"))["session"] == "desktop/api"
 
@@ -151,3 +151,82 @@ async def test_desktop_sessions_take_instructions_by_session_messaging(hub):
     await post_events(hub, ip, {"session": "api", "kind": "session_end", "data": {}})
     got = {s["name"]: s for s in (await hub.list_sessions())["sessions"]}
     assert got["api"]["instructions_via"] == "" and not got["api"]["can_receive_instructions"]
+
+
+async def test_sessions_are_picked_by_id(hub):
+    """Two sessions in one folder (a fork): listed apart, each reachable by its id."""
+    ip = "100.0.0.2"
+    for name, sid, title in (("veolia", "0b081d8c-aaaa", "Veolia"), ("veolia-2", "11ca0f74-bbbb", "Veolia (fork)")):
+        await post_events(hub, ip, {"session": name, "kind": "session_start", "data": {"cwd": "/w/veolia", "claude_session_id": sid, "title": title, "messaging": True}})
+    listed = {s["id"]: (s["title"], s["name"]) for s in (await hub.list_sessions())["sessions"]}
+    assert listed == {"0b081d8c-aaaa": ("Veolia", "veolia"), "11ca0f74-bbbb": ("Veolia (fork)", "veolia-2")}
+
+    assert hub.resolve("11ca0f74-bbbb")["name"] == "veolia-2"
+    assert hub.resolve("11CA0F74")["name"] == "veolia-2"
+    assert hub.resolve("desktop/11ca0f74")["name"] == "veolia-2"
+    assert hub.resolve("Veolia (fork)")["name"] == "veolia-2"
+    for ambiguous in ("/w/veolia", "veolia"):
+        with pytest.raises(BridgeError, match="0b081d8c-aaaa .*11ca0f74-bbbb|11ca0f74-bbbb .*0b081d8c-aaaa"):
+            hub.resolve(ambiguous)
+    with pytest.raises(BridgeError, match="No session"):
+        hub.resolve("12345678")
+
+    res = await hub.send_instruction("11ca0f74", "status?", wait_seconds=0)
+    assert res["session"] == "desktop/veolia-2"
+
+
+async def test_a_name_works_when_one_open_session_matches(hub):
+    ip = "100.0.0.2"
+    await post_events(hub, ip, {"session": "api", "kind": "session_start", "data": {"cwd": "/w/api", "claude_session_id": "old-session-1"}})
+    await post_events(hub, ip, {"session": "api", "kind": "session_end"})
+    await post_events(hub, ip, {"session": "api-2", "kind": "session_start", "data": {"cwd": "/w/api", "claude_session_id": "new-session-2"}})
+    # The closed session in the same folder doesn't make the open one ambiguous.
+    assert hub.resolve("/w/api")["name"] == "api-2"
+    assert hub.resolve("api")["name"] == "api-2"
+
+
+async def test_wait_for_result_returns_as_soon_as_the_session_replies(hub):
+    ip = "100.0.0.2"
+    await post_events(hub, ip, {"session": "web", "kind": "session_start", "data": {"cwd": "/w", "claude_session_id": "web-session-1"}})
+    # An earlier turn's result must not count as the reply.
+    await post_events(hub, ip, {"session": "web", "kind": "stop", "text": "old turn"})
+
+    send = asyncio.create_task(hub.send_instruction("web-session-1", "status?", wait_for_reply=30))
+    async with agent_client(hub, ip) as c:
+        cmd = (await c.get("/agent/commands", params={"wait": 2})).json()["commands"][0]
+        await c.post(f"/agent/commands/{cmd['id']}", json={"status": "sent"})
+        await asyncio.sleep(0.2)
+        assert not send.done()
+        started = asyncio.get_running_loop().time()
+        await post_events(hub, ip, {"session": "web", "kind": "stop", "text": "all green"})
+    res = await asyncio.wait_for(send, 5)
+    assert asyncio.get_running_loop().time() - started < 1
+    assert res["replied"] is True and res["result"] == "all green" and res["command_id"] == cmd["id"]
+
+    # Asked again later, the same command still gives its own reply.
+    again = await hub.wait_for_result(cmd["id"], timeout=0)
+    assert again["result"] == "all green"
+
+
+async def test_wait_for_result_times_out_and_reports_failure(hub):
+    ip = "100.0.0.2"
+    await post_events(hub, ip, {"session": "web", "kind": "session_start", "data": {"cwd": "/w", "claude_session_id": "web-session-1"}})
+    cid = hub._queue("desktop", "web", "instruction", {"text": "x"})
+    res = await hub.wait_for_result(cid, timeout=0.3)
+    assert res["replied"] is False and "wait_for_result again" in res["note"]
+
+    waiting = asyncio.create_task(hub.wait_for_result(cid, timeout=30))
+    await asyncio.sleep(0.1)
+    await hub.command_report("desktop", cid, "failed", "the session is closed")
+    res = await asyncio.wait_for(waiting, 5)
+    assert res["replied"] is False and res["status"] == "failed" and res["detail"] == "the session is closed"
+
+    with pytest.raises(BridgeError):
+        await hub.wait_for_result(99999)
+
+
+async def test_mcp_wait_tools(hub):
+    async with Client(build_mcp(hub)) as client:
+        tools = {t.name: t for t in await client.list_tools()}
+        assert "wait_for_result" in tools
+        assert {"wait", "timeout"} <= set(tools["send_instruction"].input_schema["properties"])
