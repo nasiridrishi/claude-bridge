@@ -1,0 +1,13 @@
+{
+  "name": "ccbridge-channel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "bun build ./channel.ts --target=bun --outdir=.check"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.20.0",
+    "zod": "^3.23.8"
+  }
+}

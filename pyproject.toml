@@ -1,0 +1,36 @@
+[project]
+name = "ccbridge"
+version = "0.1.0"
+description = "Control your Claude Code sessions on several machines from Claude, over a remote MCP connector"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+  "fastmcp>=4.2,<5",
+  "uvicorn>=0.30",
+  "starlette>=0.37",
+  "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+ccbridge-hub = "ccbridge.hub:main"
+ccbridge-agent = "ccbridge.agent:main"
+ccbridge-hook = "ccbridge.hook:main"
+ccbridge-open = "ccbridge.launcher:main"
+ccbridge-setup = "ccbridge.install:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ccbridge"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

@@ -1,0 +1,22 @@
+# Copy to agent.toml in the state folder (~/.ccbridge, or %USERPROFILE%\.ccbridge on
+# Windows) on EACH machine that runs Claude Code sessions. It holds no secrets.
+[agent]
+# The hub's agent API: the hub machine's Tailscale IP and port 8790.
+hub_url = "http://100.x.y.z:8790"
+# Label shown in list_sessions, for example which Claude account this machine uses.
+account = ""
+# How hooks and the channel reach this agent: "auto" uses a Unix socket on macOS and
+# Linux and 127.0.0.1 with a random token on Windows. You rarely need to change it.
+local_transport = "auto"
+# local_port = 8791         # only for the tcp transport (Windows)
+# socket_path = "..."       # only for the unix transport; default <state folder>/agent.sock
+# Claude Code. A full path is safest for a login service (`which claude`, or `where claude` on Windows).
+claude_bin = "claude"
+# Folders where Claude may resume a CLOSED session headless. Empty = never.
+resume_allowlist = []
+resume_timeout_seconds = 1800
+# macOS and Linux: if no channel picks up an instruction in 60s, type it into the
+# session's tmux window instead (no confirmation that it arrived).
+tmux_fallback = false
+# Pass permission prompts to Claude. Also needs the hub setting and CCB_PERMISSION_RELAY=1.
+allow_permission_relay = false

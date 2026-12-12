@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.db
+*.db-*
+*.env
+.env
+hub.toml
+agent.toml
+!config/*.example.toml
+node_modules/
+.DS_Store
+channel/.check/

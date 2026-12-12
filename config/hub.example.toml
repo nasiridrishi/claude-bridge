@@ -1,0 +1,29 @@
+# Copy to hub.toml in the state folder (~/.ccbridge, or %USERPROFILE%\.ccbridge on
+# Windows) on the ONE machine that runs the hub.
+[hub]
+# This machine's Funnel address (`tailscale funnel status` shows it). No trailing slash.
+public_url = "https://YOUR-MACHINE.YOUR-TAILNET.ts.net"
+# Your numeric GitHub user ID (not the login):
+#   curl -s https://api.github.com/users/YOUR-LOGIN   (the "id" field)
+# Only this GitHub account can use the connector.
+github_user_id = 0
+# MCP listener. Funnel forwards public HTTPS on 443 to this.
+mcp_host = "127.0.0.1"
+mcp_port = 8787
+# Agent API: this machine's Tailscale IP (`tailscale ip -4`). Never funnel this port.
+agent_listen_host = "100.x.y.z"
+agent_listen_port = 8790
+# db_path = "..."           # default <state folder>/hub.db
+# env_file = "..."          # default <state folder>/hub.env
+# Let Claude answer permission prompts. Off unless you turn it on here AND on the machine's agent.
+allow_permission_relay = false
+
+[agents]
+# Tailscale IP of each machine running an agent = the name the bridge shows for it.
+# The hub machine can run an agent too.
+"100.x.y.z" = "laptop"
+"100.a.b.c" = "desktop"
+
+[push]
+provider = "none"   # ntfy | pushover | none
+ntfy_url = "https://ntfy.sh"
