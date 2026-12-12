@@ -39,8 +39,11 @@ async def wait_for(pred, timeout=15):
     raise AssertionError("timed out")
 
 
-async def run_hook(home: Path, session: str, payload: dict) -> None:
+async def run_hook(home: Path, session: str, payload: dict, config_dir: Path | None = None) -> None:
     env = {**os.environ, "CCB_SESSION": session, "CCB_HOME": str(home)}
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
     proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "ccbridge.hook", stdin=asyncio.subprocess.PIPE, env=env)
     await proc.communicate(json.dumps(payload).encode())
     assert proc.returncode == 0
@@ -64,8 +67,11 @@ async def test_end_to_end(tmp_path, transport):
     try:
         await wait_for(lambda: agent_server.started and hub_server.started)
 
-        await run_hook(home, "e2e", {"hook_event_name": "SessionStart", "session_id": "cc-1", "cwd": str(tmp_path), "source": "startup"})
+        profile = tmp_path / ".claude-work"
+        await run_hook(home, "e2e", {"hook_event_name": "SessionStart", "session_id": "cc-1", "cwd": str(tmp_path), "source": "startup"}, profile)
         await wait_for(lambda: hub.store.session("test-machine", "e2e") is not None)
+        await wait_for(lambda: hub.store.session("test-machine", "e2e")["profile"] == "work")
+        assert agent.registry.get("e2e")["config_dir"] == str(profile)
 
         env = {**os.environ, "CCB_SESSION": "e2e", "CCB_HOME": str(home)}
         client = await asyncio.create_subprocess_exec(

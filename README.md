@@ -98,7 +98,7 @@ The hub must be on whenever you want to reach your sessions. A desktop that stay
    ccbridge-setup channel
    ccbridge-setup service agent
    ```
-   `hooks` backs up `~/.claude/settings.json` and adds only the bridge hooks. `channel` installs the channel's packages and registers it as the user-scope MCP server `ccb`.
+   `hooks` backs up `~/.claude/settings.json` and adds only the bridge hooks. `channel` installs the channel's packages and registers it as the user-scope MCP server `ccb`. With more than one Claude account on the machine, see [Several Claude accounts on one machine](#several-claude-accounts-on-one-machine).
 3. Optional short command. zsh or bash: `alias ccb='ccbridge-open'` in your shell profile. PowerShell: `function ccb { ccbridge-open @args }` in `$PROFILE`.
 
 ### 4. Connect Claude
@@ -110,6 +110,25 @@ In Claude, add a custom connector (Settings, Connectors) with the URL `https://<
 1. In any project folder: `ccbridge-open test` (or `ccb test`). Accept the development channel prompt; Claude Code asks at every start during the channels research preview.
 2. Ask Claude to list your Claude Code sessions, then to send `test` an instruction.
 3. Check the push on your phone when it finishes.
+
+## Several Claude accounts on one machine
+
+Claude Code keeps each account in its own config folder, picked with `CLAUDE_CONFIG_DIR`. Tools such as [Claude Spaces](https://github.com/nasiridrishi/claude-spaces) give each profile the folder `~/.claude-<profile>`. One agent per machine serves every profile.
+
+1. Add the hooks and the channel to every profile:
+   ```
+   ccbridge-setup hooks --all-profiles
+   ccbridge-setup channel --all-profiles
+   ```
+   Or one at a time with `--profile <name>` (`default` is `~/.claude`) or `--config-dir <path>` for any other folder. A `settings.json` that several profiles share through a link gets the hooks once and stays shared.
+2. Open a session on a profile:
+   ```
+   ccbridge-open --profile work api
+   ```
+   Bridge options go before the session name; anything after it goes to `claude`. Without `--profile`, `ccbridge-open` uses `CLAUDE_CONFIG_DIR` from your shell, or the default folder.
+3. `list_sessions` shows each session's profile, and a headless resume runs on the profile the session was opened with.
+
+Session names are per machine, across all profiles: `ccbridge-open` refuses a name that is already open on another profile.
 
 ## Per-OS notes
 
@@ -130,7 +149,7 @@ Windows sessions run in the terminal you start them from. `tmux_fallback` needs 
 - Local API: never on a network address. On Windows the token is new at every agent start and lives only in the state folder.
 - What the bridge can do: inject text into sessions started with `ccbridge-open`, and resume closed sessions in allowlisted folders. No shell or file tools. Headless resumes run with `--permission-prompts none`, so prompts are denied, never bypassed.
 - Injected text arrives as `<channel source="ccb" from="claude_bridge" ...>`. Every MCP call is in the hub's audit table. Results are capped and obvious secrets redacted before they leave the hub. Pushes carry only the session name and what happened.
-- Never reads Claude credentials. One Claude account per OS user; if two accounts share a machine, use two OS users, each with its own agent.
+- Never reads Claude credentials. It only passes each session's own `CLAUDE_CONFIG_DIR` back to `claude` on resume.
 
 ## Limits
 

@@ -128,3 +128,10 @@ async def test_permission_relay_when_on(tmp_path):
     assert hub.store.command(res["command_id"])["payload"] == {"request_id": "abcde", "behavior": "allow"}
     async with Client(build_mcp(hub)) as client:
         assert "answer_permission" in {t.name for t in await client.list_tools()}
+
+
+async def test_sessions_show_their_profile(hub):
+    await post_events(hub, "100.0.0.2", {"session": "api", "kind": "session_start", "data": {"cwd": "/w", "profile": "work"}})
+    await post_events(hub, "100.0.0.2", {"session": "web", "kind": "session_start", "data": {"cwd": "/w"}})
+    got = {s["name"]: s["profile"] for s in (await hub.list_sessions())["sessions"]}
+    assert got == {"api": "work", "web": "default"}

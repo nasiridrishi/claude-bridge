@@ -18,11 +18,45 @@ from typing import Any
 
 ENDPOINT_FILE = "agent-endpoint.json"
 TOKEN_HEADER = "X-CCB-Token"
+CONFIG_DIR_HEADER = "X-CCB-Config-Dir"
+DEFAULT_PROFILE = "default"
+PROFILE_PREFIX = ".claude-"
 
 
 def state_dir() -> Path:
     """~/.ccbridge, or $CCB_HOME if set."""
     return Path(os.environ.get("CCB_HOME") or Path.home() / ".ccbridge").expanduser()
+
+
+def default_claude_dir() -> Path:
+    return Path.home() / ".claude"
+
+
+def profile_dir(profile: str) -> Path | None:
+    """The Claude Code config folder for a profile name, or None for the default one.
+
+    Follows the Claude Spaces layout: profile ``work`` lives in ``~/.claude-work``."""
+    return None if profile == DEFAULT_PROFILE else Path.home() / f"{PROFILE_PREFIX}{profile}"
+
+
+def profile_name(config_dir: str | os.PathLike[str] | None) -> str:
+    """A short label for a Claude Code config folder: ``~/.claude-work`` is ``work``."""
+    if not config_dir:
+        return DEFAULT_PROFILE
+    path = Path(config_dir).expanduser()
+    if path == default_claude_dir():
+        return DEFAULT_PROFILE
+    name = path.name
+    return name[len(PROFILE_PREFIX) :] if name.startswith(PROFILE_PREFIX) and len(name) > len(PROFILE_PREFIX) else name
+
+
+def current_config_dir(environ: dict[str, str] | None = None) -> str:
+    """CLAUDE_CONFIG_DIR as an absolute path, or "" when Claude Code uses its default folder."""
+    raw = (os.environ if environ is None else environ).get("CLAUDE_CONFIG_DIR", "")
+    if not raw:
+        return ""
+    path = Path(os.path.expandvars(raw)).expanduser()
+    return "" if path == default_claude_dir() else str(path.absolute())
 
 
 def default_transport() -> str:

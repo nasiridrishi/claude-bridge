@@ -1,12 +1,18 @@
 """ccbridge-setup: wire claude-bridge into this machine. You run it; it changes only
 what each subcommand says.
 
-    ccbridge-setup hooks   [--dry-run]       add the bridge hooks to ~/.claude/settings.json
-    ccbridge-setup channel [--dry-run]       install the channel and register it with Claude Code
+    ccbridge-setup hooks   [PROFILE] [--dry-run]   add the bridge hooks to a profile's settings.json
+    ccbridge-setup channel [PROFILE] [--dry-run]   install the channel and register it with Claude Code
     ccbridge-setup service hub|agent [--dry-run] [--uninstall]
                                              run the hub or agent at login:
                                              launchd (macOS), systemd --user (Linux),
                                              Task Scheduler (Windows)
+
+PROFILE picks which Claude Code config folders to change:
+    (nothing)            CLAUDE_CONFIG_DIR if set, else ~/.claude
+    --profile NAME       ~/.claude-NAME (Claude Spaces layout); "default" is ~/.claude
+    --config-dir PATH    any folder
+    --all-profiles       ~/.claude and every ~/.claude-* folder
 """
 
 from __future__ import annotations
@@ -23,7 +29,8 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
-from .local import state_dir
+from .config import SESSION_NAME_RE
+from .local import PROFILE_PREFIX, current_config_dir, default_claude_dir, profile_dir, profile_name, state_dir
 
 REPO = Path(__file__).resolve().parent.parent
 HOOK_EVENTS = {"SessionStart": 5, "SessionEnd": 2, "Stop": 5, "StopFailure": 5, "Notification": 5}
@@ -70,20 +77,70 @@ def merge_hooks(settings: dict[str, Any], command: str) -> dict[str, Any]:
     return settings
 
 
+# ------------------------------------------------------------------------ profiles
+def profile_folders(args: argparse.Namespace, home: Path | None = None, environ: dict[str, str] | None = None) -> list[str]:
+    """The Claude Code config folders a command applies to. "" is the default folder."""
+    home = home or Path.home()
+    if getattr(args, "all_profiles", False):
+        found = sorted(str(p) for p in home.glob(f"{PROFILE_PREFIX}*") if p.is_dir() and not p.name.startswith(f"{PROFILE_PREFIX}instances"))
+        return ["", *found]
+    if getattr(args, "profile", None):
+        if not SESSION_NAME_RE.match(args.profile):
+            raise SystemExit(f"ccbridge-setup: bad profile name {args.profile!r}")
+        folder = profile_dir(args.profile)
+        return [str(folder) if folder else ""]
+    if getattr(args, "config_dir", None):
+        return [current_config_dir({"CLAUDE_CONFIG_DIR": args.config_dir})]
+    return [current_config_dir(environ)]
+
+
+def claude_env(config_dir: str, environ: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment that makes `claude` use this config folder."""
+    env = dict(os.environ if environ is None else environ)
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
+    else:
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    return env
+
+
+def settings_files(folders: list[str]) -> list[tuple[str, Path]]:
+    """(profile, settings.json) per folder, once per real file: Claude Spaces links a
+    shared settings.json into each profile, and that file needs the hooks only once."""
+    seen: set[str] = set()
+    out = []
+    for folder in folders:
+        path = Path(folder or default_claude_dir()) / "settings.json"
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        out.append((profile_name(folder), path))
+    return out
+
+
+# --------------------------------------------------------------------------- hooks
 def cmd_hooks(args: argparse.Namespace) -> int:
-    path = Path.home() / ".claude" / "settings.json"
-    settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    text = json.dumps(merge_hooks(settings, hook_command(script_path("ccbridge-hook"))), indent=2) + "\n"
-    if args.dry_run:
-        print(text)
-        return 0
-    if path.exists():
-        backup = path.with_name(f"settings.json.bak-{int(time.time())}")
-        shutil.copy2(path, backup)
-        print(f"backup: {backup}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    print(f"claude-bridge hooks added to {path}")
+    folders = profile_folders(args)
+    for folder in folders:
+        if folder and not Path(folder).is_dir():
+            print(f"ccbridge-setup: no Claude Code profile folder at {folder}", file=sys.stderr)
+            return 1
+    command = hook_command(script_path("ccbridge-hook"))
+    for profile, path in settings_files(folders):
+        settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        text = json.dumps(merge_hooks(settings, command), indent=2) + "\n"
+        shared = f" (shared from {os.path.realpath(path)})" if path.is_symlink() else ""
+        if args.dry_run:
+            print(f"# {path}{shared}\n{text}")
+            continue
+        if path.exists():
+            backup = path.with_name(f"settings.json.bak-{int(time.time())}")
+            shutil.copy2(path, backup)
+            print(f"backup: {backup}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")  # follows a symlink, so a shared file stays shared
+        print(f"claude-bridge hooks added to {path} (profile {profile}){shared}")
     return 0
 
 
@@ -107,13 +164,22 @@ def cmd_channel(args: argparse.Namespace) -> int:
     if not (channel_dir / "channel.ts").exists():
         print(f"ccbridge-setup: no channel at {channel_dir}; install with `uv tool install --editable <repo>`", file=sys.stderr)
         return 1
-    for command, cwd, must in channel_steps(bun, claude, channel_dir):
-        print("$", " ".join(command))
-        if args.dry_run:
-            continue
-        rc = subprocess.run(command, cwd=cwd, capture_output=not must).returncode
-        if must and rc != 0:
-            return rc
+    folders = profile_folders(args)
+    for folder in folders:
+        if folder and not Path(folder).is_dir():
+            print(f"ccbridge-setup: no Claude Code profile folder at {folder}", file=sys.stderr)
+            return 1
+    steps = channel_steps(bun, claude, channel_dir)
+    install, register = steps[:1], steps[1:]
+    for folder in folders:
+        for command, cwd, must in (install if folder == folders[0] else []) + register:
+            note = "" if command[0] == bun else f"   # profile {profile_name(folder)}"
+            print("$", " ".join(command) + note)
+            if args.dry_run:
+                continue
+            rc = subprocess.run(command, cwd=cwd, env=claude_env(folder), capture_output=not must).returncode
+            if must and rc != 0:
+                return rc
     return 0
 
 
@@ -252,14 +318,22 @@ def cmd_service(args: argparse.Namespace) -> int:
     return 0
 
 
+def add_profile_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--dry-run", action="store_true")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--profile", metavar="NAME", help="the profile in ~/.claude-NAME (Claude Spaces layout); 'default' is ~/.claude")
+    which.add_argument("--config-dir", metavar="PATH", help="any Claude Code config folder")
+    which.add_argument("--all-profiles", action="store_true", help="~/.claude and every ~/.claude-* folder")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ccbridge-setup", description="Wire claude-bridge into this machine.")
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("hooks", help="add the bridge hooks to ~/.claude/settings.json")
-    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("hooks", help="add the bridge hooks to a profile's settings.json")
+    add_profile_args(p)
     p.set_defaults(func=cmd_hooks)
     p = sub.add_parser("channel", help="install the ccb channel and register it with Claude Code")
-    p.add_argument("--dry-run", action="store_true")
+    add_profile_args(p)
     p.set_defaults(func=cmd_channel)
     p = sub.add_parser("service", help="run the hub or agent at login")
     p.add_argument("role", choices=["hub", "agent"])

@@ -23,6 +23,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 from starlette.applications import Starlette
@@ -33,7 +34,7 @@ from starlette.routing import Route
 
 from . import __version__
 from .config import SESSION_NAME_RE, AgentConfig, expand
-from .local import TOKEN_HEADER, write_endpoint
+from .local import CONFIG_DIR_HEADER, TOKEN_HEADER, profile_name, write_endpoint
 from .local import state_dir as default_state_dir
 from .redact import MAX_RESULT_CHARS, clean
 
@@ -82,8 +83,9 @@ class Registry:
         except (OSError, ValueError):
             self.data = {}
 
-    def update(self, session: str, **fields: Any) -> None:
-        self.data.setdefault(session, {}).update({k: v for k, v in fields.items() if v not in (None, "")})
+    def update(self, session: str, exact: dict[str, Any] | None = None, **fields: Any) -> None:
+        """Set fields, skipping empty ones. Fields in `exact` are set even when empty."""
+        self.data.setdefault(session, {}).update({k: v for k, v in fields.items() if v not in (None, "")}, **(exact or {}))
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             tmp = self.path.with_suffix(".tmp")
@@ -228,10 +230,14 @@ class Agent:
         if not known_id or known_id != claude_session_id:
             await self.report(cid, "failed", "this machine does not know that Claude Code session id")
             return
-        await self.report(cid, "with_agent", "running headless")
+        await self.report(cid, "with_agent", f"running headless on profile {profile_name(rec.get('config_dir'))}")
         claude = shutil.which(self.cfg.claude_bin) or self.cfg.claude_bin  # finds claude.exe / claude.cmd on Windows
         args = [claude, "-p", "--resume", known_id, "--output-format", "json", "--permission-prompts", "none"]
-        env = {**os.environ, "CCB_SESSION": session, "CCB_HEADLESS": "1"}
+        config_dir = str(rec.get("config_dir", ""))
+        if config_dir and not Path(config_dir).is_dir():
+            await self.report(cid, "failed", f"this session's Claude profile folder is gone ({profile_name(config_dir)})")
+            return
+        env = resume_env(dict(os.environ), session, config_dir)
         extra: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -249,7 +255,14 @@ class Agent:
         if not result and err:
             result = err.decode(errors="replace")[-2000:]
         note = f"\n\n[{denials} permission request(s) were denied]" if denials else ""
-        self.emit({"session": session, "kind": "resume_result", "text": clean(result, MAX_RESULT_CHARS) + note, "data": {"command_id": cid, "cwd": cwd}})
+        self.emit(
+            {
+                "session": session,
+                "kind": "resume_result",
+                "text": clean(result, MAX_RESULT_CHARS) + note,
+                "data": {"command_id": cid, "cwd": cwd, "profile": profile_name(config_dir)},
+            }
+        )
         await self.report(cid, "done" if ok and proc.returncode == 0 else "failed", "" if ok else "claude reported an error")
 
     # ------------------------------------------------------------- socket API
@@ -271,13 +284,18 @@ class Agent:
             event = normalize_hook(payload, session)
             if not event:
                 return JSONResponse({"ignored": True})
+            config_dir = config_dir_of(request.headers.get(CONFIG_DIR_HEADER.lower()))
+            if config_dir is None:
+                return JSONResponse({"error": "bad config dir"}, status_code=400)
+            profile = {"config_dir": config_dir, "profile": profile_name(config_dir)}
             data = event["data"]
+            data["profile"] = profile["profile"]
             if event["kind"] == "session_start":
-                agent.registry.update(session, cwd=data.get("cwd"), claude_session_id=data.get("claude_session_id"), open=True)
+                agent.registry.update(session, exact=profile, cwd=data.get("cwd"), claude_session_id=data.get("claude_session_id"), open=True)
             elif event["kind"] == "session_end":
                 agent.registry.update(session, open=False)
             elif data.get("claude_session_id"):
-                agent.registry.update(session, claude_session_id=data.get("claude_session_id"), cwd=data.get("cwd"))
+                agent.registry.update(session, exact=profile, claude_session_id=data.get("claude_session_id"), cwd=data.get("cwd"))
             agent.emit(event)
             return JSONResponse({"ok": True})
 
@@ -346,6 +364,26 @@ class Agent:
                 Route("/channel/permission_request", permission_request, methods=["POST"]),
             ]
         )
+
+
+def config_dir_of(header: str | None) -> str | None:
+    """The CLAUDE_CONFIG_DIR a hook sent: "" for the default folder, None if malformed."""
+    if not header:
+        return ""
+    value = unquote(header)
+    if len(value) > 1000 or "\x00" in value or not Path(value).is_absolute():
+        return None
+    return value
+
+
+def resume_env(environ: dict[str, str], session: str, config_dir: str) -> dict[str, str]:
+    """Environment for a headless resume: the session's own profile, never the agent's."""
+    env = {**environ, "CCB_SESSION": session, "CCB_HEADLESS": "1"}
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
+    else:
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    return env
 
 
 class _RequireToken:

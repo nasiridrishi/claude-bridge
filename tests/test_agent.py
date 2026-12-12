@@ -63,7 +63,8 @@ async def test_hooks_reach_the_hub(setup):
     await local.post("/hook", headers={"x-ccb-session": "../bad"}, content="{}")
     await drain(agent, hub)
     assert [e["kind"] for e in hub.events] == ["session_start"]
-    assert agent.registry.get("web") == {"cwd": str(tmp), "claude_session_id": "abc", "open": True}
+    assert agent.registry.get("web") == {"cwd": str(tmp), "claude_session_id": "abc", "open": True, "config_dir": "", "profile": "default"}
+    assert hub.events[0]["data"]["profile"] == "default"
 
 
 async def test_channel_flow(setup):

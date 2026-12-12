@@ -114,6 +114,9 @@ class Hub:
             self.store.upsert_session(machine, name, cwd=cwd)
         if claude_id:
             self.store.upsert_session(machine, name, claude_session_id=claude_id)
+        profile = str(data.get("profile", ""))[:100]
+        if profile:
+            self.store.upsert_session(machine, name, profile=profile)
 
         limit = MAX_RESULT_CHARS if kind in ("stop", "resume_result") else MAX_EVENT_CHARS
         text = clean(event.get("text"), limit)
@@ -187,6 +190,7 @@ class Hub:
                     "name": r["name"],
                     "machine": r["machine"],
                     "account": r["account"],
+                    "profile": r["profile"] or "default",
                     "folder": r["cwd"],
                     "state": r["state"],
                     "can_receive_instructions": bool(r["channel_connected"]) and r["state"] != "closed",
@@ -395,7 +399,7 @@ def build_mcp(hub: Hub, auth: Any = None):
 
     @mcp.tool(annotations={"readOnlyHint": True})
     async def list_sessions(machine: str | None = None) -> dict:
-        """List Claude Code sessions the bridge knows on every machine: name, machine, account, folder, state, whether it can take instructions now, and the last event."""
+        """List Claude Code sessions the bridge knows on every machine: name, machine, account, profile (the Claude Code config folder it runs under), folder, state, whether it can take instructions now, and the last event."""
         return await run("list_sessions", {"machine": machine}, hub.list_sessions(machine))
 
     @mcp.tool(annotations={"readOnlyHint": True})

@@ -3,7 +3,8 @@
 [agent]
 # The hub's agent API: the hub machine's Tailscale IP and port 8790.
 hub_url = "http://100.x.y.z:8790"
-# Label shown in list_sessions, for example which Claude account this machine uses.
+# Label shown in list_sessions for this machine. Each session also shows its own
+# Claude Code profile (config folder), so one agent serves every account here.
 account = ""
 # How hooks and the channel reach this agent: "auto" uses a Unix socket on macOS and
 # Linux and 127.0.0.1 with a random token on Windows. You rarely need to change it.

@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   machine TEXT NOT NULL,
   name TEXT NOT NULL,
   account TEXT NOT NULL DEFAULT '',
+  profile TEXT NOT NULL DEFAULT '',
   cwd TEXT NOT NULL DEFAULT '',
   claude_session_id TEXT NOT NULL DEFAULT '',
   state TEXT NOT NULL DEFAULT 'unknown',
@@ -86,6 +87,9 @@ class Store:
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
+            columns = {r["name"] for r in self._db.execute("PRAGMA table_info(sessions)")}
+            if "profile" not in columns:  # databases made before profiles existed
+                self._db.execute("ALTER TABLE sessions ADD COLUMN profile TEXT NOT NULL DEFAULT ''")
 
     # -- helpers -------------------------------------------------------------
     def _q(self, sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
