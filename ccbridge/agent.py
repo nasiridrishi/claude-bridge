@@ -46,7 +46,8 @@ NEEDS_YOU_TYPES = {"permission_prompt", "elicitation_dialog"}
 BRIDGE_TAG = "[via claude-bridge]"
 CLAUDE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,99}$")
 AUTO_NAME_MAX = 36
-SENT_RE = re.compile(r"^\W*SENT\W*$")
+# The helper is asked for a bare SENT, but often adds what it did after it ("SENT: delivered to ...").
+SENT_RE = re.compile(r"^\W*SENT\b(?!_)")
 NOT_SENT_RE = re.compile(r"^\W*NOT_SENT\W*:?\s*(.*)$")
 
 
@@ -652,16 +653,14 @@ def login_hint(config_dir: str) -> str:
 
 
 def helper_outcome(result: str) -> tuple[bool, str]:
-    """(sent, reason) from the helper's last line."""
+    """(sent, reason) from the helper's answer: its last line that starts with SENT or NOT_SENT."""
     lines = [ln.strip() for ln in (result or "").strip().splitlines() if ln.strip()]
-    if not lines:
-        return False, ""
-    last = lines[-1]
-    m = NOT_SENT_RE.match(last)
-    if m:
-        return False, m.group(1).strip() or "the helper did not send it"
-    if SENT_RE.match(last):
-        return True, ""
+    for line in reversed(lines):
+        m = NOT_SENT_RE.match(line)
+        if m:
+            return False, m.group(1).strip() or "the helper did not send it"
+        if SENT_RE.match(line):
+            return True, ""
     return False, ""
 
 

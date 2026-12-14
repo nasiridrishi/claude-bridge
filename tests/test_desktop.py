@@ -107,6 +107,30 @@ def test_helper_outcome():
     assert helper_outcome("") == (False, "")
 
 
+def test_helper_outcome_with_commentary_after_sent():
+    """The helper often explains what it did on the SENT line; that is still a delivery."""
+    assert helper_outcome("SENT: delivered to session a30x1 [a54552] (exact name match, the only one).") == (True, "")
+    truist = (
+        'SENT: delivered the connection-check message to the "Truist" session [00c529]. '
+        "Its inbox confirmed receipt, but I have not seen its reply."
+    )
+    assert helper_outcome(truist) == (True, "")
+    assert helper_outcome("SENT\nThe session will reply when its turn ends.") == (True, "")
+    assert helper_outcome("SENTENCE without an answer") == (False, "")
+
+
+async def test_a_sent_line_with_commentary_counts_as_delivered(agent):
+    a, hub, local, tmp = agent
+    a.cfg.claude_bin = fake_claude(
+        tmp,
+        "import json,sys\nsys.stdin.read()\n"
+        "print(json.dumps({'result':'SENT: delivered to session api [a54552] (exact name match, the only one).','is_error':False}))\n",
+    )
+    await local.post("/hook", headers={"x-ccb-messaging": "1"}, content=hook("SessionStart", "d1", "/w/api"))
+    await a.handle_command({"id": 21, "session": "api", "kind": "instruction", "payload": {"text": "x"}})
+    assert hub.reports[-1][:2] == (21, "sent")
+
+
 def fake_claude(tmp: Path, body: str) -> str:
     script = tmp / "fake_helper.py"
     script.write_text(body, encoding="utf-8")

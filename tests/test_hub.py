@@ -230,3 +230,15 @@ async def test_mcp_wait_tools(hub):
         tools = {t.name: t for t in await client.list_tools()}
         assert "wait_for_result" in tools
         assert {"wait", "timeout"} <= set(tools["send_instruction"].input_schema["properties"])
+
+
+async def test_wait_for_result_still_finds_a_reply_after_a_failed_report(hub):
+    """An agent that reported failed for an instruction that did get through: a reply that
+    arrives later is still picked up by wait_for_result."""
+    ip = "100.0.0.2"
+    await post_events(hub, ip, {"session": "web", "kind": "session_start", "data": {"cwd": "/w", "claude_session_id": "web-session-1"}})
+    cid = hub._queue("desktop", "web", "instruction", {"text": "x"})
+    await hub.command_report("desktop", cid, "failed", "not delivered: SENT: delivered, but I have not seen its reply")
+    await post_events(hub, ip, {"session": "web", "kind": "stop", "text": "OK /w"})
+    res = await hub.wait_for_result(cid, timeout=0)
+    assert res["replied"] is True and res["result"] == "OK /w"
