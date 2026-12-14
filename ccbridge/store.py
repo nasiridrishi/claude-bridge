@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS commands (
   status TEXT NOT NULL,
   detail TEXT NOT NULL DEFAULT '',
   updated_at REAL NOT NULL,
-  after_event INTEGER NOT NULL DEFAULT 0
+  after_event INTEGER NOT NULL DEFAULT 0,
+  passed_after INTEGER
 );
 CREATE INDEX IF NOT EXISTS commands_machine_status ON commands (machine, status);
 CREATE TABLE IF NOT EXISTS agents (
@@ -93,6 +94,8 @@ NEW_COMMAND_COLUMNS = (
     # The last event id when the command was queued: its result is the session's first
     # finished turn after this.
     ("after_event", "INTEGER NOT NULL DEFAULT 0"),
+    # The last event id when the agent first said it passed the command to the session.
+    ("passed_after", "INTEGER"),
 )
 
 
@@ -185,13 +188,26 @@ class Store:
         )
         return _event(rows[0]) if rows else None
 
-    def first_event_after(self, machine: str, session: str, after: int, kinds: tuple[str, ...]) -> dict[str, Any] | None:
+    def reply_event(
+        self, machine: str, session: str, after: int, kinds: tuple[str, ...], command_id: int, untagged_after: int | None
+    ) -> dict[str, Any] | None:
+        """A command's reply: the first event after `after` whose agent names the command
+        among those the turn took in. An event without that list (an older agent, or one
+        that couldn't read the transcript) counts only after event `untagged_after`."""
         marks = ",".join("?" for _ in kinds)
         rows = self._q(
-            f"SELECT * FROM events WHERE machine = ? AND session = ? AND id > ? AND kind IN ({marks}) ORDER BY id LIMIT 1",
+            f"SELECT * FROM events WHERE machine = ? AND session = ? AND id > ? AND kind IN ({marks}) ORDER BY id LIMIT 500",
             (machine, session, after, *kinds),
         )
-        return _event(rows[0]) if rows else None
+        for row in rows:
+            event = _event(row)
+            commands = event["data"].get("commands")
+            if commands is None:
+                if untagged_after is not None and event["id"] > untagged_after:
+                    return event
+            elif command_id in commands:
+                return event
+        return None
 
     def last_event_id(self) -> int:
         rows = self._q("SELECT COALESCE(MAX(id), 0) AS m FROM events")
@@ -218,6 +234,9 @@ class Store:
             self.set_command_status(r["id"], WITH_AGENT)
             out.append(_command(r))
         return out
+
+    def mark_passed_on(self, command_id: int) -> None:
+        self._x("UPDATE commands SET passed_after = ? WHERE id = ? AND passed_after IS NULL", (self.last_event_id(), command_id))
 
     def set_command_status(self, command_id: int, status: str, detail: str = "") -> None:
         self._x(

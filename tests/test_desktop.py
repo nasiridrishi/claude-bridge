@@ -10,7 +10,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 
-from ccbridge.agent import Agent, folder_name, helper_args, helper_env, helper_outcome, helper_prompt
+from ccbridge.agent import Agent, folder_name, helper_args, helper_env, helper_outcome, helper_prompt, scan_transcript
 from ccbridge.config import AgentConfig
 from ccbridge.hook import headers_for
 from test_agent import FakeHub, drain
@@ -259,3 +259,53 @@ def test_helper_prompt_by_name():
     p = helper_prompt("/w/veolia", "", "hello", name="Veolia (fork)")
     assert "\nVeolia (fork)\n" in p and "working directory" not in p and "hello" in p
     assert "working directory" in helper_prompt("/w/veolia", "", "hello")
+
+
+def peer_entry(text: str) -> dict:
+    """A transcript line for a message another session sent, as Claude Code writes it."""
+    return {"type": "user", "isMeta": True, "origin": {"kind": "peer", "body": text}, "message": {"role": "user", "content": f"Another Claude session sent a message:\n{text}"}}
+
+
+def write_lines(path: Path, entries: list[dict]) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        for e in entries:
+            f.write(json.dumps(e) + "\n")
+
+
+def test_scan_transcript_finds_only_prompts_and_picks_up_where_it_left_off(tmp_path):
+    t = tmp_path / "t.jsonl"
+    tool_output = {"type": "user", "message": {"content": [{"type": "tool_result", "content": "[via claude-bridge #9] from a log"}]}}
+    write_lines(t, [peer_entry("[via claude-bridge #30] An instruction ..."), tool_output, {"type": "assistant", "message": {"content": "[via claude-bridge #8]"}}])
+    found, offset = scan_transcript(str(t), -1)
+    assert found == {30}
+    write_lines(t, [{"type": "user", "message": {"content": "[via claude-bridge #31] typed"}}])
+    assert scan_transcript(str(t), offset)[0] == {31}
+    assert scan_transcript(str(tmp_path / "missing.jsonl"), -1) is None
+
+
+async def test_a_stop_names_the_instructions_its_turn_took_in(agent):
+    """Two instructions in quick succession: the turn that answers the first must not be
+    taken as the reply to the second, which the session hadn't received yet."""
+    a, hub, local, tmp = agent
+    a.cfg.claude_bin = fake_claude(tmp, "import json,sys\nsys.stdin.read()\nprint(json.dumps({'result':'SENT','is_error':False}))\n")
+    t = tmp / "session.jsonl"
+    write_lines(t, [peer_entry("[via claude-bridge #3] long ago")])
+    h = {"x-ccb-messaging": "1"}
+    await local.post("/hook", headers=h, content=hook("SessionStart", "d1", "/w/api"))
+    await a.handle_command({"id": 30, "session": "api", "kind": "instruction", "payload": {"text": "first"}})
+    await a.handle_command({"id": 31, "session": "api", "kind": "instruction", "payload": {"text": "second"}})
+
+    write_lines(t, [peer_entry("[via claude-bridge #30] An instruction ...\n\nfirst")])
+    await local.post("/hook", headers=h, content=hook("Stop", "d1", "/w/api", last_assistant_message="one", transcript_path=str(t)))
+    write_lines(t, [peer_entry("[via claude-bridge #31] An instruction ...\n\nsecond")])
+    await local.post("/hook", headers=h, content=hook("Stop", "d1", "/w/api", last_assistant_message="two", transcript_path=str(t)))
+    # With nothing awaited, a stop carries no list, and the hub falls back to timing.
+    await local.post("/hook", headers=h, content=hook("Stop", "d1", "/w/api", last_assistant_message="three", transcript_path=str(t)))
+    await drain(a, hub)
+    stops = [(e["text"], e["data"].get("commands")) for e in hub.events if e["kind"] == "stop"]
+    assert stops == [("one", [30]), ("two", [31]), ("three", None)]
+
+
+def test_helper_prompt_names_the_command():
+    assert "[via claude-bridge #31] An instruction" in helper_prompt("/w", "", "hi", command_id=31)
+    assert "[via claude-bridge] An instruction" in helper_prompt("/w", "", "hi")

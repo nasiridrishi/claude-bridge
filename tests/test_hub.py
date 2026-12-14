@@ -242,3 +242,31 @@ async def test_wait_for_result_still_finds_a_reply_after_a_failed_report(hub):
     await post_events(hub, ip, {"session": "web", "kind": "stop", "text": "OK /w"})
     res = await hub.wait_for_result(cid, timeout=0)
     assert res["replied"] is True and res["result"] == "OK /w"
+
+
+async def test_a_reply_goes_to_the_instruction_its_turn_took_in(hub):
+    """Two instructions queued seconds apart: the turn answering the first is not the
+    second's reply, even though it ended after the second was queued."""
+    ip = "100.0.0.2"
+    await post_events(hub, ip, {"session": "web", "kind": "session_start", "data": {"cwd": "/w", "claude_session_id": "web-session-1"}})
+    first = hub._queue("desktop", "web", "instruction", {"text": "a"})
+    second = hub._queue("desktop", "web", "instruction", {"text": "b"})
+    for cid in (first, second):
+        await hub.command_report("desktop", cid, "sent")
+    await post_events(hub, ip, {"session": "web", "kind": "stop", "text": "answer a", "data": {"commands": [first]}})
+    assert (await hub.wait_for_result(first, timeout=0))["result"] == "answer a"
+    assert (await hub.wait_for_result(second, timeout=0))["replied"] is False
+    await post_events(hub, ip, {"session": "web", "kind": "stop", "text": "answer b", "data": {"commands": [second]}})
+    assert (await hub.wait_for_result(second, timeout=0))["result"] == "answer b"
+
+
+async def test_without_a_list_a_turn_counts_only_once_the_instruction_was_passed_on(hub):
+    ip = "100.0.0.2"
+    await post_events(hub, ip, {"session": "web", "kind": "session_start", "data": {"cwd": "/w", "claude_session_id": "web-session-1"}})
+    cid = hub._queue("desktop", "web", "instruction", {"text": "a"})
+    await hub.command_report("desktop", cid, "with_agent", "passing it on")
+    await post_events(hub, ip, {"session": "web", "kind": "stop", "text": "an earlier turn"})
+    assert (await hub.wait_for_result(cid, timeout=0))["replied"] is False
+    await hub.command_report("desktop", cid, "sent")
+    await post_events(hub, ip, {"session": "web", "kind": "stop", "text": "answer a"})
+    assert (await hub.wait_for_result(cid, timeout=0))["result"] == "answer a"

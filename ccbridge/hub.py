@@ -28,7 +28,7 @@ from . import __version__
 from .config import SESSION_NAME_RE, HubConfig
 from .push import Pusher
 from .redact import MAX_EVENT_CHARS, MAX_RESULT_CHARS, clean
-from .store import DELIVERED, DONE, FAILED, OPEN_STATUSES, SENT, WITH_AGENT, Store
+from .store import DELIVERED, DONE, FAILED, OPEN_STATUSES, QUEUED, SENT, WITH_AGENT, Store
 
 log = logging.getLogger("ccbridge.hub")
 
@@ -172,6 +172,8 @@ class Hub:
         limit = MAX_RESULT_CHARS if kind in ("stop", "resume_result") else MAX_EVENT_CHARS
         text = clean(event.get("text"), limit)
         keep = {k: str(v)[:500] for k, v in data.items() if k in ("source", "reason", "error_type", "notification_type", "request_id", "tool_name", "command_id")}
+        if kind in ("stop", "stop_failure") and isinstance(data.get("commands"), list):
+            keep["commands"] = [int(c) for c in data["commands"][:50] if isinstance(c, int) or (isinstance(c, str) and c.isdigit())]
         if kind == "permission_request":
             keep["description"] = clean(data.get("description"), 1000)
             keep["input_preview"] = clean(data.get("input_preview"), 3000)
@@ -217,6 +219,8 @@ class Hub:
             return False
         if status not in (SENT, DELIVERED, DONE, FAILED, WITH_AGENT):
             return False
+        if status in (SENT, DELIVERED):
+            self.store.mark_passed_on(command_id)
         self.store.set_command_status(command_id, status, clean(detail, 1000))
         if cmd["kind"] == "instruction" and status in (SENT, DELIVERED):
             self.store.upsert_session(machine, cmd["session"], state="working", bridge_turn_pending=1)
@@ -312,7 +316,8 @@ class Hub:
         """Wait until the turn a command started ends, or it fails, or the timeout passes.
 
         Wakes as soon as the session's stop event reaches the hub; nothing polls on a fixed
-        sleep. The reply is the session's first finished turn after the command was queued."""
+        sleep. The reply is the first finished turn that the agent says took the instruction
+        in; where the agent can't tell, the first one after the instruction reached the session."""
         cmd = self.store.command(int(command_id))
         if not cmd:
             raise BridgeError(f"No instruction with id {command_id}.")
@@ -323,7 +328,7 @@ class Hub:
         while True:
             changed = self._changed
             cmd = self.store.command(int(command_id))
-            event = self.store.first_event_after(cmd["machine"], cmd["session"], cmd["after_event"], kinds)
+            event = self.store.reply_event(cmd["machine"], cmd["session"], cmd["after_event"], kinds, cmd["id"], self._untagged_after(cmd))
             status = await self.instruction_status(cmd["id"])
             if event:
                 return {**status, "replied": True, "kind": event["kind"], "time": _iso(event["ts"]), "result": event["text"]}
@@ -336,6 +341,19 @@ class Hub:
                 await asyncio.wait_for(changed.wait(), timeout=remaining)
             except asyncio.TimeoutError:
                 pass
+
+    @staticmethod
+    def _untagged_after(cmd: dict[str, Any]) -> int | None:
+        """Where a reply without the agent's list of instructions may start for this command."""
+        if cmd["kind"] != "instruction":
+            return cmd["after_event"]
+        if cmd.get("passed_after") is not None:
+            return max(cmd["after_event"], cmd["passed_after"])
+        # A failure report can be wrong (the helper misread its own answer), so a turn
+        # after it still counts. Commands from before passed_after existed count too.
+        if cmd["status"] in (QUEUED, WITH_AGENT):
+            return None
+        return cmd["after_event"]
 
     async def instruction_status(self, command_id: int, wait_seconds: float = 0) -> dict[str, Any]:
         deadline = time.monotonic() + max(0.0, min(float(wait_seconds), 20))
