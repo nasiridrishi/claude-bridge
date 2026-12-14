@@ -20,6 +20,7 @@ from test_agent import FakeHub, drain
 def agent(tmp_path, monkeypatch):
     # Claude Code's live session list is read from ~/.claude; keep the real one out of tests.
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     hub = FakeHub()
     cfg = AgentConfig(hub_url="http://hub", state_dir=tmp_path)
     a = Agent(cfg, client=httpx.AsyncClient(transport=hub.transport(), base_url="http://hub"))

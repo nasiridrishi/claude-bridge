@@ -91,8 +91,7 @@ def _alive(pid: Any) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
-        # os.kill on Windows ends the process instead of probing it; trust the file there.
-        return True
+        return _alive_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -100,6 +99,25 @@ def _alive(pid: Any) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _alive_windows(pid: int) -> bool:
+    # os.kill on Windows ends the process instead of probing it, so ask the kernel.
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    process_query_limited_information, error_access_denied, still_active = 0x1000, 5, 259
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:
+        # Access denied still means the process exists.
+        return ctypes.GetLastError() == error_access_denied
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def normalize_hook(payload: dict[str, Any], session: str) -> dict[str, Any] | None:
